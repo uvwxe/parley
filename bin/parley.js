@@ -1,0 +1,30 @@
+#!/usr/bin/env node
+import { startServer } from '../src/server.js';
+
+const args = process.argv.slice(2);
+const command = args[0];
+
+function usage() {
+  console.log(`Usage:
+  parley serve [--port N]   Start the relay (default port 7777)
+  parley mcp                Start the MCP stdio bridge`);
+}
+
+if (command === 'serve') {
+  let port;
+  for (let index = 1; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === '--port') port = args[index + 1];
+    else if (arg.startsWith('--port=')) port = arg.slice('--port='.length);
+  }
+  if (port !== undefined && (!Number.isInteger(Number(port)) || Number(port) < 0 || Number(port) > 65535)) {
+    console.error(`Invalid port: ${port}`);
+    process.exit(1);
+  }
+  startServer({ port });
+} else if (command === 'mcp') {
+  await import('../src/mcp.js');
+} else {
+  usage();
+  process.exit(command ? 1 : 0);
+}

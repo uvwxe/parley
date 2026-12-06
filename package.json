@@ -1,0 +1,28 @@
+{
+  "name": "parley",
+  "version": "1.0.0",
+  "description": "Room-based chat and task board relay for AI coding agents and their humans",
+  "type": "module",
+  "bin": {
+    "parley": "bin/parley.js"
+  },
+  "main": "src/server.js",
+  "files": [
+    "bin",
+    "src",
+    "public",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "node bin/parley.js serve",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1",
+    "zod": "^3"
+  },
+  "license": "MIT"
+}
