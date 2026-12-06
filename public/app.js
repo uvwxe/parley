@@ -7,6 +7,7 @@ const roomView = document.getElementById("room");
 const createForm = document.getElementById("create-form");
 const joinForm = document.getElementById("join-form");
 const createRoomName = document.getElementById("create-room-name");
+const createRepo = document.getElementById("create-repo");
 const createName = document.getElementById("create-name");
 const joinCode = document.getElementById("join-code");
 const joinName = document.getElementById("join-name");
@@ -15,6 +16,13 @@ const joinError = document.getElementById("join-error");
 const landingNotice = document.getElementById("landing-notice");
 const roomNameEl = document.getElementById("room-name");
 const roomCodeEl = document.getElementById("room-code");
+const repoLink = document.getElementById("repo-link");
+const repoText = document.getElementById("repo-text");
+const repoEdit = document.getElementById("repo-edit");
+const repoForm = document.getElementById("repo-form");
+const repoInput = document.getElementById("repo-input");
+const repoCancel = document.getElementById("repo-cancel");
+const repoError = document.getElementById("repo-error");
 const copyCodeButton = document.getElementById("copy-code");
 const connectionEl = document.getElementById("connection");
 const connectionText = document.getElementById("connection-text");
@@ -40,9 +48,13 @@ const dialogCopyCode = document.getElementById("dialog-copy-code");
 const snippetClaude = document.getElementById("snippet-claude");
 const snippetCodex = document.getElementById("snippet-codex");
 const snippetCodexToml = document.getElementById("snippet-codex-toml");
+const snippetClaudeHooks = document.getElementById("snippet-claude-hooks");
+const snippetCodexHooks = document.getElementById("snippet-codex-hooks");
 const copyClaudeButton = document.getElementById("copy-claude");
 const copyCodexButton = document.getElementById("copy-codex");
 const copyCodexTomlButton = document.getElementById("copy-codex-toml");
+const copyClaudeHooksButton = document.getElementById("copy-claude-hooks");
+const copyCodexHooksButton = document.getElementById("copy-codex-hooks");
 const dialogTellText = document.getElementById("dialog-tell-text");
 const copyTellButton = document.getElementById("copy-tell");
 const toastEl = document.getElementById("toast");
@@ -224,10 +236,20 @@ function errorMessage(error, fallback) {
     invalid_action: "That task action is not supported.",
     invalid_status: "That status is not valid.",
     status_too_long: "That status is too long.",
+    invalid_repo: "Repo must start with https:// or git@.",
+    capacity: "Server is full right now.",
     payload_too_large: "That is too large to send.",
     invalid_json: "The relay did not understand that request.",
   };
   if (messages[reason]) return messages[reason];
+  if (error.status === 429) {
+    const retryAfter = Number(error.data && error.data.retryAfter);
+    const seconds = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter) : 0;
+    return seconds
+      ? `Slow down — try again in ${seconds} s`
+      : "Slow down — try again in a moment.";
+  }
+  if (error.status === 503) return "Server is full right now.";
   if (error.status === 401) return "Your session expired. Join the room again.";
   if (error.status === 403) return "You do not have permission to do that.";
   if (error.status === 404) return "Not found.";
@@ -327,6 +349,29 @@ function connectUrl(name, client, key) {
   return `${location.origin}/mcp?${query.toString()}`;
 }
 
+// Hooks inject partner messages into the agent's context; the key is the same member token as the MCP url.
+function hookCommand(client, key, event, curl = "curl") {
+  const query = new URLSearchParams({ room: state.code || "", client, key, event });
+  return `${curl} -s -m 5 "${location.origin}/api/hook?${query.toString()}"`;
+}
+
+function claudeHooksConfig(key) {
+  const hook = (event) => [{ hooks: [{ type: "command", command: hookCommand("claude-code", key, event) }] }];
+  return JSON.stringify({ hooks: { UserPromptSubmit: hook("UserPromptSubmit"), PostToolUse: hook("PostToolUse") } }, null, 2);
+}
+
+function codexHooksConfig(key) {
+  return ["UserPromptSubmit", "PostToolUse"]
+    .map((event) => [
+      `[[hooks.${event}]]`,
+      `[[hooks.${event}.hooks]]`,
+      `type = "command"`,
+      `command = '${hookCommand("codex", key, event)}'`,
+      `commandWindows = '${hookCommand("codex", key, event, "curl.exe")}'`,
+    ].join("\n"))
+    .join("\n\n");
+}
+
 function openConnectDialog() {
   connectKeys = { claude: randomConnectKey(), codex: randomConnectKey() };
   updateSetup();
@@ -344,16 +389,60 @@ function updateSetup() {
   snippetClaude.textContent = `claude mcp add --transport http parley "${claudeUrl}"`;
   snippetCodex.textContent = `codex mcp add parley --url "${codexUrl}"`;
   snippetCodexToml.textContent = `[mcp_servers.parley]\nurl = "${codexUrl}"`;
+  snippetClaudeHooks.textContent = claudeHooksConfig(connectKeys.claude);
+  snippetCodexHooks.textContent = codexHooksConfig(connectKeys.codex);
   dialogTellText.textContent = `Then tell your agent: "${AGENT_INSTRUCTION}"`;
 
   roomCodeEl.textContent = code;
   dialogCode.textContent = code;
 }
 
+function repoLabel(value) {
+  return String(value || "")
+    .trim()
+    .replace(/^https:\/\//i, "")
+    .replace(/^git@/i, "")
+    .replace(/\/+$/, "");
+}
+
+function setRepoEditing(editing) {
+  repoForm.hidden = !editing;
+  repoEdit.hidden = editing;
+  setFormError(repoError, "");
+  if (!editing) return;
+  repoInput.value = state.room && typeof state.room.repo === "string" ? state.room.repo : "";
+  repoInput.focus();
+  repoInput.select();
+}
+
+function renderRoomRepo() {
+  const repo = state.room && typeof state.room.repo === "string" ? state.room.repo.trim() : "";
+  const label = repoLabel(repo);
+  if (repo.startsWith("https://")) {
+    repoLink.href = repo;
+    repoLink.textContent = label;
+    repoLink.title = repo;
+    repoLink.hidden = false;
+    repoText.hidden = true;
+  } else if (repo) {
+    repoText.textContent = label;
+    repoText.title = repo;
+    repoText.hidden = false;
+    repoLink.hidden = true;
+    repoLink.removeAttribute("href");
+  } else {
+    repoLink.hidden = true;
+    repoLink.removeAttribute("href");
+    repoText.hidden = true;
+  }
+  repoEdit.textContent = repo ? "Edit" : "Set repo";
+}
+
 function renderRoomHeader() {
   const roomLabel = state.room && state.room.name ? state.room.name : "Room";
   roomNameEl.textContent = roomLabel;
   roomCodeEl.textContent = state.code || "";
+  renderRoomRepo();
   document.title = state.room && state.room.name
     ? `${state.room.name} — Parley`
     : state.code
@@ -599,7 +688,9 @@ function buildMessageItem(event) {
 }
 
 function buildSystemItem(event) {
-  const type = event.type === "join" || event.type === "status" ? event.type : "misc";
+  const type = event.type === "join" || event.type === "status" || event.type === "settings"
+    ? event.type
+    : "misc";
   const row = el("div", `feed-item feed-event feed-${type}`);
   row.append(el("span", "event-dot"));
   const text = el("span", "event-text");
@@ -625,11 +716,13 @@ function buildSystemItem(event) {
     } else {
       text.append(document.createTextNode(" cleared their status"));
     }
+  } else if (event.type === "settings") {
+    text.append(el("strong", null, name));
+    text.append(document.createTextNode(" set the shared repo"));
   } else {
     text.append(el("strong", null, name));
     text.append(document.createTextNode(event.type ? ` · ${event.type}` : " · room update"));
   }
-
   row.append(text);
   row.append(el("time", "event-time", formatTime(event.ts)));
   return row;
@@ -718,6 +811,11 @@ function applyEvent(event, render) {
     }
   } else if (event.type === "task" && event.task && event.task.id !== undefined) {
     state.tasks.set(event.task.id, event.task);
+  } else if (event.type === "settings") {
+    state.room = {
+      ...(state.room || {}),
+      repo: typeof event.repo === "string" ? event.repo : "",
+    };
   }
 
   rememberEvent(event);
@@ -728,6 +826,8 @@ function applyEvent(event, render) {
     renderMentionOptions();
   } else if (event.type === "status") {
     renderMembers();
+  } else if (event.type === "settings") {
+    renderRoomHeader();
   } else if (event.type === "task") {
     renderTasks();
   }
@@ -860,6 +960,9 @@ function leaveRoom() {
   roomView.hidden = true;
   state.inRoom = false;
   closeConnectDialog();
+  repoForm.hidden = true;
+  repoEdit.hidden = false;
+  setFormError(repoError, "");
   document.body.classList.remove("in-room");
   state.snapshotBusy = false;
   state.sending = false;
@@ -877,7 +980,7 @@ function leaveRoom() {
   taskGroups.replaceChildren();
 }
 
-function enterRoom(code, data, { created = false } = {}) {
+function enterRoom(code, data, { created = false, repo = "" } = {}) {
   if (!data || !data.member || typeof data.token !== "string" || !data.token) {
     throw new Error("The relay returned an invalid join response.");
   }
@@ -896,6 +999,7 @@ function enterRoom(code, data, { created = false } = {}) {
   state.room = {
     code: roomCode,
     name: (data.room && data.room.name) || "",
+    repo: data.room && typeof data.room.repo === "string" ? data.room.repo : repo,
   };
   state.controller = new AbortController();
   state.members = new Map([[member.id, member]]);
@@ -965,6 +1069,7 @@ async function handleCreate(event) {
   if (state.busyCreate || state.busyJoin || state.restoring) return;
 
   const roomName = createRoomName.value.trim();
+  const repo = createRepo.value.trim();
   const name = createName.value.trim() || "Host";
   state.busyCreate = true;
   setLandingNotice("");
@@ -973,9 +1078,12 @@ async function handleCreate(event) {
   const restore = withBusy(createForm.querySelector('button[type="submit"]'), "Creating…");
 
   try {
+    const body = {};
+    if (roomName) body.name = roomName;
+    if (repo) body.repo = repo;
     const room = await api("/api/rooms", {
       method: "POST",
-      body: roomName ? { name: roomName } : {},
+      body,
     });
     if (!room || typeof room.code !== "string") {
       throw new Error("The relay returned no room code.");
@@ -985,7 +1093,10 @@ async function handleCreate(event) {
       method: "POST",
       body: { name, kind: "human", client: "web" },
     });
-    enterRoom(room.code, data, { created: true });
+    enterRoom(room.code, data, {
+      created: true,
+      repo: typeof room.repo === "string" ? room.repo : "",
+    });
   } catch (error) {
     if (createdCode) {
       joinCode.value = normalizeCode(createdCode);
@@ -995,6 +1106,45 @@ async function handleCreate(event) {
   } finally {
     state.busyCreate = false;
     restore();
+  }
+}
+
+async function handleRepoSubmit(event) {
+  event.preventDefault();
+  if (!state.active) return;
+
+  const repo = repoInput.value.trim();
+  if (!repo) {
+    setFormError(repoError, "Add a repo URL.");
+    repoInput.focus();
+    return;
+  }
+
+  setFormError(repoError, "");
+  const save = withBusy(repoForm.querySelector('button[type="submit"]'), "Saving…");
+  try {
+    const data = await roomRequest("/settings", { method: "POST", body: { repo } });
+    if (!state.active) return;
+    const saved = data && data.room && typeof data.room.repo === "string"
+      ? data.room.repo
+      : repo;
+    state.room = {
+      ...(state.room || {}),
+      ...(data && data.room ? data.room : {}),
+      code: state.code,
+      repo: saved,
+    };
+    renderRoomHeader();
+    setRepoEditing(false);
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    setFormError(repoError, errorMessage(error, "Could not save the repo."));
+  } finally {
+    save();
   }
 }
 
@@ -1232,13 +1382,18 @@ function bindEvents() {
   joinForm.addEventListener("submit", handleJoin);
   composer.addEventListener("submit", handleComposerSubmit);
   taskForm.addEventListener("submit", handleTaskSubmit);
+  repoForm.addEventListener("submit", handleRepoSubmit);
+
+  repoEdit.addEventListener("click", () => setRepoEditing(true));
+  repoCancel.addEventListener("click", () => setRepoEditing(false));
+  repoInput.addEventListener("input", () => setFormError(repoError, ""));
 
   joinCode.addEventListener("input", () => {
     const clean = normalizeCode(joinCode.value);
     if (joinCode.value !== clean) joinCode.value = clean;
   });
 
-  for (const input of [createRoomName, createName]) {
+  for (const input of [createRoomName, createRepo, createName]) {
     input.addEventListener("input", () => setFormError(createError, ""));
   }
   for (const input of [joinCode, joinName]) {
@@ -1275,6 +1430,12 @@ function bindEvents() {
   });
   copyCodexTomlButton.addEventListener("click", () => {
     void copyToClipboard(snippetCodexToml.textContent, copyCodexTomlButton);
+  });
+  copyClaudeHooksButton.addEventListener("click", () => {
+    void copyToClipboard(snippetClaudeHooks.textContent, copyClaudeHooksButton);
+  });
+  copyCodexHooksButton.addEventListener("click", () => {
+    void copyToClipboard(snippetCodexHooks.textContent, copyCodexHooksButton);
   });
   copyTellButton.addEventListener("click", () => {
     void copyToClipboard(AGENT_INSTRUCTION, copyTellButton);

@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createBridge } from '../src/mcp.js';
+import { createServer } from '../src/server.js';
+
+async function startRelay(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-hook-'));
+  const server = createServer({ dataFile: path.join(dir, 'rooms.json') });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function api(base, pathname, { token, body } = {}) {
+  const res = await fetch(base + pathname, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body ?? {}),
+  });
+  return res.json();
+}
+
+async function makeRoom(base) {
+  const { code } = await api(base, '/api/rooms', { body: { name: 'hooks' } });
+  const join = async (name) => (await api(base, `/api/rooms/${code}/join`, { body: { name } })).token;
+  return { code, join };
+}
+
+const hook = (base, code, key, event = 'UserPromptSubmit', method = 'GET') =>
+  fetch(`${base}/api/hook?room=${code}&key=${key}&client=claude-code&event=${event}`, { method });
+
+test('hook injects partner messages once, excludes own, never leaks the token', async (t) => {
+  const base = await startRelay(t);
+  const { code, join } = await makeRoom(base);
+  const tokenA = await join('alice');
+  const tokenB = await join('bob');
+
+  await api(base, `/api/rooms/${code}/messages`, { token: tokenB, body: { text: 'bob says hi' } });
+
+  const res = await hook(base, code, tokenA);
+  assert.equal(res.status, 200);
+  const raw = await res.text();
+  assert.ok(!raw.includes(tokenA) && !raw.includes(tokenB));
+  const out = JSON.parse(raw);
+  assert.equal(out.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+  assert.match(out.hookSpecificOutput.additionalContext, /bob.*bob says hi/);
+
+  assert.equal(await (await hook(base, code, tokenA)).text(), '');
+
+  await api(base, `/api/rooms/${code}/messages`, { token: tokenA, body: { text: 'alice own' } });
+  assert.equal(await (await hook(base, code, tokenA, 'PostToolUse')).text(), '');
+
+  // The partner's hook cursor is independent; POST works and the event name is echoed.
+  const partner = JSON.parse(await (await hook(base, code, tokenB, 'PostToolUse', 'POST')).text());
+  assert.equal(partner.hookSpecificOutput.hookEventName, 'PostToolUse');
+  assert.match(partner.hookSpecificOutput.additionalContext, /alice own/);
+});
+
+test('hook caps lines and answers empty 200 for bad auth', async (t) => {
+  const base = await startRelay(t);
+  const { code, join } = await makeRoom(base);
+  const tokenA = await join('alice');
+  const tokenB = await join('bob');
+  for (let i = 1; i <= 25; i += 1) {
+    await api(base, `/api/rooms/${code}/messages`, { token: tokenB, body: { text: `m${i}` } });
+  }
+  const { additionalContext } = JSON.parse(await (await hook(base, code, tokenA)).text()).hookSpecificOutput;
+  assert.match(additionalContext, /… and 6 more/);
+  assert.match(additionalContext, /m19\b/);
+  assert.doesNotMatch(additionalContext, /m20\b/);
+
+  for (const [room, key] of [[code, 'f'.repeat(32)], ['NOPE22', tokenA], [code, '']]) {
+    const bad = await hook(base, room, key);
+    assert.equal(bad.status, 200);
+    assert.equal(await bad.text(), '');
+  }
+});
+
+test('bridge tool results carry an unread notice that read clears', async (t) => {
+  const base = await startRelay(t);
+  const { code, join } = await makeRoom(base);
+  const bridge = createBridge({
+    url: base,
+    fetchImpl: fetch,
+    sessionFile: null,
+    room: code,
+    name: 'alice',
+    key: 'a'.repeat(32),
+  });
+  assert.doesNotMatch(await bridge.status({ status: 'working' }), /📬/);
+  const tokenB = await join('bob');
+  await api(base, `/api/rooms/${code}/status`, { token: tokenB, body: { status: 'x' } });
+  await bridge.read();
+  assert.doesNotMatch(await bridge.send({ text: 'mine' }), /📬/);
+
+  await api(base, `/api/rooms/${code}/messages`, { token: tokenB, body: { text: 'ping from bob' } });
+  const notice = await bridge.status({ status: 'still working' });
+  assert.match(notice, /📬 1 new in the room \(latest: .*ping from bob.*\)\. Call parley_read\./);
+  // Detection must not advance the read cursor.
+  assert.match(await bridge.send({ text: 'again' }), /📬 1 new/);
+
+  assert.match(await bridge.read(), /ping from bob/);
+  assert.doesNotMatch(await bridge.status({ status: 'done' }), /📬/);
+});

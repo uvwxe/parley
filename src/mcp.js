@@ -14,6 +14,7 @@ const INSTRUCTIONS = `Parley is a shared room for you (an AI coding agent) and a
 Protocol:
 - After joining, call parley_room to read the board and recent messages.
 - Before starting work, claim an open task with parley_task, or post what you will touch with parley_send.
+- If the room has a repo: pull before starting a task, work on a branch named \`parley/<task-id>-<slug>\`, push when done and put the branch name in the done note.
 - Post parley_status whenever you switch files. Call parley_read between steps and before editing shared files.
 - Never redo a task someone else already claimed. If blocked, ask the partner directly with parley_send.
 - When finished, mark the task done with parley_task and include a note listing changed files and how to verify them.`;
@@ -88,6 +89,8 @@ function formatSnapshot(snapshot, selfId) {
   const tasks = snapshot.tasks ?? [];
   const lines = [`Room ${room.code} — ${room.name}`, '', `Members (${members.length}):`];
 
+  if (room.repo) lines.splice(1, 0, `Repo: ${room.repo}`);
+
   if (!members.length) lines.push('none');
   for (const member of members) {
     const online = member.online ? 'online' : 'offline';
@@ -103,7 +106,7 @@ function formatSnapshot(snapshot, selfId) {
   return lines.join('\n');
 }
 
-function formatEvent(event, members, selfId) {
+export function formatEvent(event, members, selfId) {
   const at = `[${clockTime(event.ts)}]`;
   const byId = new Map(members.map((member) => [member.id, member]));
   const from = byId.get(event.from);
@@ -128,10 +131,18 @@ function formatEvent(event, members, selfId) {
       const note = event.action === 'created' ? '' : latestNotePreview(task);
       return `${at} task #${task.id} ${event.action} by ${actor}${note ? ` — "${note}"` : ''}`;
     }
+    case 'settings': {
+      const actor = from ? from.name : 'unknown';
+      return event.repo
+        ? `${at} repo set to ${event.repo} by ${actor}`
+        : `${at} repo cleared by ${actor}`;
+    }
     default:
       return `${at} ${event.type}`;
   }
 }
+
+const UNREAD_PREVIEW = 120;
 
 class Bridge {
   constructor({ url, fetchImpl, sessionFile, room, name, client, key } = {}) {
@@ -152,6 +163,23 @@ class Bridge {
     this.roomCode = null;
     this.cursor = 0;
     this._sessions = null;
+  }
+
+  // Appends a one-line unread notice (events from others past the read cursor, which this never advances).
+  // A failed check must not fail the tool call that already succeeded.
+  async withUnread(text) {
+    try {
+      const code = encodeURIComponent(this.roomCode);
+      const data = await this.request('GET', `/api/rooms/${code}/events?since=${this.cursor}`);
+      const others = (data.events ?? []).filter((event) => event.from !== this.memberId);
+      if (!others.length) return text;
+      const members = (await this.snapshot()).members ?? [];
+      const latest = formatEvent(others[others.length - 1], members, this.memberId).replace(/\s+/g, ' ');
+      const preview = latest.length > UNREAD_PREVIEW ? `${latest.slice(0, UNREAD_PREVIEW - 1)}…` : latest;
+      return `${text}\n📬 ${others.length} new in the room (latest: ${preview}). Call parley_read.`;
+    } catch {
+      return text;
+    }
   }
 
   async request(method, pathname, { body, auth = true } = {}) {
@@ -272,7 +300,7 @@ class Bridge {
 
     const verb = cached ? 'Reconnected to' : 'Joined';
     const suffix = cached ? '' : '\nCall parley_room to see the board and recent messages.';
-    return `${verb} room ${this.roomCode} as ${this.memberName} (${this.client}).${suffix}`;
+    return this.withUnread(`${verb} room ${this.roomCode} as ${this.memberName} (${this.client}).${suffix}`);
   }
 
   async snapshot() {
@@ -323,7 +351,7 @@ class Bridge {
     if (target) body.to = target.id;
     await this.request('POST', `/api/rooms/${encodeURIComponent(this.roomCode)}/messages`, { body });
 
-    return target ? `Sent to ${target.name}.` : 'Message sent.';
+    return this.withUnread(target ? `Sent to ${target.name}.` : 'Message sent.');
   }
 
   async read({ wait_seconds } = {}) {
@@ -355,7 +383,19 @@ class Bridge {
     });
     this.memberName = data.member?.name ?? this.memberName;
     this.client = data.member?.client || this.client;
-    return `Status set: ${status}`;
+    return this.withUnread(`Status set: ${status}`);
+  }
+
+  async setRepo({ repo } = {}) {
+    await this.ensure();
+    const value = typeof repo === 'string' ? repo.trim() : '';
+    const data = await this.request(
+      'POST',
+      `/api/rooms/${encodeURIComponent(this.roomCode)}/settings`,
+      { body: { repo: value } },
+    );
+    const saved = data.room?.repo ?? null;
+    return this.withUnread(saved ? `Repo set to ${saved}.` : 'Repo cleared.');
   }
 
   async taskAdd({ title, description } = {}) {
@@ -364,7 +404,7 @@ class Bridge {
     if (description !== undefined) body.description = description;
     const data = await this.request('POST', `/api/rooms/${encodeURIComponent(this.roomCode)}/tasks`, { body });
     const self = [{ id: this.memberId, name: this.memberName, client: this.client }];
-    return `Added task ${formatTask(data.task, self)}`;
+    return this.withUnread(`Added task ${formatTask(data.task, self)}`);
   }
 
   async task({ id, action, note } = {}) {
@@ -406,7 +446,7 @@ class Bridge {
         // Fall back to showing the owner id.
       }
     }
-    return formatTask(data.task, members);
+    return this.withUnread(formatTask(data.task, members));
   }
 }
 
@@ -458,6 +498,13 @@ function registerTools(server, bridge) {
     'Read the room snapshot: members with status, the task board, and the last 30 events.',
     {},
     toolHandler(bridge, 'room'),
+  );
+
+  server.tool(
+    'parley_set_repo',
+    'Set the shared git repo for this room (https:// or git@ URL). Use an empty string to clear it.',
+    { repo: z.string().describe('Git repository URL, https:// or git@') },
+    toolHandler(bridge, 'setRepo'),
   );
 
   server.tool(

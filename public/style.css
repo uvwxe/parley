@@ -502,6 +502,66 @@ body.in-room {
   font-size: 11px;
 }
 
+.room-repo {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.repo-link {
+  display: inline-block;
+  max-width: 360px;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+a.repo-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.repo-edit {
+  flex: none;
+  height: 24px;
+  padding: 0 7px;
+  font-size: 10px;
+}
+
+.repo-form {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.repo-form input[type="text"] {
+  width: min(280px, 46vw);
+  height: 28px;
+  padding: 4px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.repo-form .btn {
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.repo-error {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 11px;
+}
+
 .room-tools {
   display: flex;
   flex: none;
@@ -812,6 +872,10 @@ body.in-room {
 
 .feed-status .event-dot {
   background: var(--accent);
+}
+
+.feed-settings .event-dot {
+  background: var(--green);
 }
 
 .event-text {
@@ -1442,6 +1506,15 @@ body.in-room {
 
   .room-ident {
     width: 100%;
+  }
+
+  .repo-form {
+    width: 100%;
+  }
+
+  .repo-form input[type="text"] {
+    width: auto;
+    flex: 1;
   }
 
   .room-tools {

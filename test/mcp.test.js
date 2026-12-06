@@ -438,6 +438,7 @@ test('serves MCP over Streamable HTTP with client-chosen keys', async () => {
         'parley_read',
         'parley_room',
         'parley_send',
+        'parley_set_repo',
         'parley_status',
         'parley_task',
         'parley_task_add',

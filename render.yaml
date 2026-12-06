@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: parley
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: PARLEY_TRUST_PROXY
+        value: "1"
