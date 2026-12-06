@@ -88,7 +88,7 @@ function createFakeRelay() {
 
     if (method === 'POST' && url.pathname === '/api/rooms') {
       const room = makeRoom('ABC123', body?.name ?? 'Parley room');
-      return json(201, { code: room.code, name: room.name });
+      return json(201, { code: room.code, name: room.name, ownerKey: 'f'.repeat(64) });
     }
 
     if ((match = url.pathname.match(/^\/api\/rooms\/([^/]+)\/join$/)) && method === 'POST') {
@@ -260,6 +260,8 @@ test('create_room joins under your_name', async () => {
     const result = await bridge.createRoom({ name: 'Login sprint', your_name: 'alice' });
 
     assert.match(result, /ABC123/);
+    assert.match(result, /\/r\/ABC123#claim=f{64}/);
+    assert.match(result, /Don't share it/);
     const room = relay.rooms.get('ABC123');
     assert.equal(room.name, 'Login sprint');
     assert.equal(room.members.length, 1);
@@ -364,7 +366,7 @@ test('claiming a task claimed by someone else names the owner', async () => {
     await assert.rejects(
       () => bridge.task({ id: 1, action: 'claim' }),
       (error) => {
-        assert.match(error.message, /already claimed by bob/);
+        assert.match(error.message, /already claimed by:[\s\S]*bob/);
         return true;
       },
     );
@@ -404,23 +406,35 @@ async function startHttpRelay() {
   };
 }
 
-test('serves MCP over Streamable HTTP with client-chosen keys', async () => {
+test('serves MCP over Streamable HTTP with invite keys (Bearer header or query)', async () => {
   const relay = await startHttpRelay();
   const clients = [];
   try {
-    const created = await fetch(`${relay.base}/api/rooms`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Remote pair' }),
-    });
+    const post = async (pathname, body, token) => {
+      const res = await fetch(`${relay.base}${pathname}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, body: await res.json() };
+    };
+    const created = await post('/api/rooms', { name: 'Remote pair' });
     assert.equal(created.status, 201);
-    const { code } = await created.json();
+    const { code, ownerKey } = created.body;
+    const host = await post(`/api/rooms/${code}/join`, { name: 'host', kind: 'human', token: ownerKey });
+    const seat = async (name) =>
+      (await post(`/api/rooms/${code}/invites`, { name }, host.body.token)).body.key;
 
-    const keyA = 'a'.repeat(32);
-    const keyB = 'b'.repeat(32);
-    const connect = async (name, key) => {
+    const keyA = await seat('alice');
+    const keyB = await seat('bob');
+    const connect = async (name, key, viaHeader) => {
+      const url = new URL(`${relay.base}/mcp?room=${code}&name=${name}&client=claude-code${viaHeader ? '' : `&key=${key}`}`);
       const transport = new StreamableHTTPClientTransport(
-        new URL(`${relay.base}/mcp?room=${code}&name=${name}&client=claude-code&key=${key}`),
+        url,
+        viaHeader ? { requestInit: { headers: { authorization: `Bearer ${key}` } } } : {},
       );
       const client = new Client({ name: `test-${name}`, version: '1.0.0' });
       clients.push(client);
@@ -428,7 +442,7 @@ test('serves MCP over Streamable HTTP with client-chosen keys', async () => {
       return client;
     };
 
-    const alice = await connect('alice', keyA);
+    const alice = await connect('alice', keyA, true);
     const listed = await alice.listTools();
     assert.deepEqual(
       listed.tools.map((tool) => tool.name).sort(),
@@ -452,12 +466,12 @@ test('serves MCP over Streamable HTTP with client-chosen keys', async () => {
     assert.equal(sent.isError, undefined);
     assert.match(sent.content[0].text, /Message sent\./);
 
-    const bob = await connect('bob', keyB);
+    const bob = await connect('bob', keyB, false);
     const read = await bob.callTool({ name: 'parley_read', arguments: {} });
     assert.equal(read.isError, undefined);
     assert.match(read.content[0].text, /hello from alice/);
 
-    const reconnect = await connect('alice', keyA);
+    const reconnect = await connect('alice', keyA, true);
     const room = await reconnect.callTool({ name: 'parley_room', arguments: {} });
     assert.equal(room.isError, undefined);
     assert.doesNotMatch(room.content[0].text, /name_taken/);
@@ -467,7 +481,7 @@ test('serves MCP over Streamable HTTP with client-chosen keys', async () => {
     });
     assert.equal(snapshot.status, 200);
     const body = await snapshot.json();
-    assert.equal(body.members.length, 2);
+    assert.equal(body.members.length, 3);
     assert.equal(body.members.filter((member) => member.name === 'alice').length, 1);
   } finally {
     for (const client of clients) await client.close().catch(() => {});

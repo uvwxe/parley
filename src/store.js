@@ -10,14 +10,26 @@ const DEFAULT_ROOM_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 const LIMITS = {
   name: 40,
+  client: 40,
+  roomName: 80,
   status: 280,
   text: 8000,
   title: 200,
   description: 4000,
   note: 4000,
   members: 20,
+  pending: 10,
+  invites: 20,
   repo: 300,
 };
+
+const INVITE_TTL_MS = 24 * 60 * 60 * 1000;
+const OWNER_KEY_TTL_MS = 24 * 60 * 60 * 1000;
+const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
+const SAVE_DELAY_MS = 250;
+const LAST_SEEN_SAVE_MS = 60_000;
+const MAX_WAITERS_PER_MEMBER = 4;
+const REDACTED = '[redacted secret]';
 
 const now = () => new Date().toISOString();
 
@@ -36,6 +48,9 @@ export function publicMember(member) {
     name: member.name,
     kind: member.kind,
     client: member.client,
+    role: member.role,
+    state: member.state,
+    verified: member.verified !== false,
     status: member.status,
     joinedAt: member.joinedAt,
     lastSeen: member.lastSeen,
@@ -47,6 +62,49 @@ function eventsSince(room, since) {
   return room.events.filter((event) => event.seq > since);
 }
 
+const SECRET_PATTERNS = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----|$)/g,
+  /gh[pousr]_[A-Za-z0-9]{36,}/g,
+  /github_pat_[A-Za-z0-9_]{50,}/g,
+  /sk-[A-Za-z0-9_-]{20,}/g,
+  /[sr]k_(?:live|test)_\w{16,}/g,
+  /A[KS]IA[0-9A-Z]{16}/g,
+  /xox[abprs]-[A-Za-z0-9-]{10,}/g,
+  /AIza[0-9A-Za-z_-]{35}/g,
+  /\d{8,10}:[A-Za-z0-9_-]{35}/g,
+  /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+];
+const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi;
+
+// Applied before anything is stored or broadcast.
+export function redact(value) {
+  if (typeof value !== 'string') return value;
+  // Any scheme://user:pass@; a bare user (ssh://git@host) is only a credential over http(s).
+  let out = value.replace(URL_USERINFO, (match, scheme, userinfo) =>
+    userinfo.includes(':') || /^https?:\/\/$/i.test(scheme) ? `${scheme}${REDACTED}@` : match,
+  );
+  for (const pattern of SECRET_PATTERNS) out = out.replace(pattern, REDACTED);
+  return out;
+}
+
+function cleanClient(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw new ApiError(400, 'invalid_client');
+  const client = value.trim();
+  if (client.length > LIMITS.client) throw new ApiError(400, 'client_too_long');
+  return redact(client);
+}
+
+function cleanRoomName(value) {
+  if (typeof value !== 'string' || !value.trim()) return 'Untitled room';
+  const name = value.trim();
+  if (name.length > LIMITS.roomName) throw new ApiError(400, 'name_too_long');
+  return redact(name);
+}
+
+// Task events carry only the latest note, so a long note history is not re-sent with every change.
+const eventTask = (task) => ({ ...task, notes: task.notes.slice(-1) });
+
 export function validateRepo(value) {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'string') throw new ApiError(400, 'invalid_repo');
@@ -56,14 +114,27 @@ export function validateRepo(value) {
   if (!repo.startsWith('https://') && !repo.startsWith('git@')) {
     throw new ApiError(400, 'invalid_repo');
   }
+  if (/^https:\/\/[^/]*@/.test(repo)) throw new ApiError(400, 'repo_has_credentials');
   return repo;
 }
 
-function tokenMatches(candidate, token) {
-  if (typeof candidate !== 'string' || typeof token !== 'string') return false;
-  const left = Buffer.from(candidate);
-  const right = Buffer.from(token);
+const hashToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
+
+function hashMatches(storedHash, candidateHash) {
+  if (typeof storedHash !== 'string' || typeof candidateHash !== 'string') return false;
+  const left = Buffer.from(storedHash);
+  const right = Buffer.from(candidateHash);
   return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+// Admins are the owner and admitted humans; agents never are (a prompt-injected agent must not admit anyone).
+export const isAdmin = (member) => member.state === 'admitted' && member.kind === 'human';
+
+const admittedCount = (room) => room.members.filter((member) => member.state === 'admitted').length;
+
+function pruneInvites(room) {
+  const cutoff = Date.now();
+  room.invites = room.invites.filter((invite) => Date.parse(invite.expiresAt) > cutoff);
 }
 
 function newestEventTs(events) {
@@ -76,7 +147,32 @@ function newestEventTs(events) {
 function normalizeRoom(raw) {
   if (!raw || typeof raw !== 'object' || typeof raw.code !== 'string') return null;
   const members = Array.isArray(raw.members)
-    ? raw.members.filter((member) => member && typeof member.token === 'string')
+    ? raw.members
+        .filter(
+          (member) =>
+            member && (typeof member.token === 'string' || typeof member.tokenHash === 'string'),
+        )
+        .map((member) => {
+          const { token, ...rest } = member;
+          return {
+            ...rest,
+            tokenHash: typeof token === 'string' ? hashToken(token) : member.tokenHash,
+            state: member.state === 'pending' ? 'pending' : 'admitted',
+            role: member.role === 'owner' ? 'owner' : 'member',
+            verified:
+              typeof member.verified === 'boolean' ? member.verified : member.state !== 'pending',
+          };
+        })
+    : [];
+  if (!members.some((member) => member.role === 'owner')) {
+    const first = members.find((member) => member.kind === 'human' && member.state === 'admitted');
+    if (first) first.role = 'owner';
+  }
+  const invites = Array.isArray(raw.invites)
+    ? raw.invites.filter(
+        (invite) =>
+          invite && typeof invite.tokenHash === 'string' && typeof invite.name === 'string',
+      )
     : [];
   const tasks = Array.isArray(raw.tasks) ? raw.tasks : [];
   const events = Array.isArray(raw.events) ? raw.events.slice(-MAX_EVENTS) : [];
@@ -94,12 +190,21 @@ function normalizeRoom(raw) {
     name: typeof raw.name === 'string' && raw.name ? raw.name : 'Untitled room',
     createdAt,
     repo,
+    locked: raw.locked === true,
+    ownerKeyHash: typeof raw.ownerKeyHash === 'string' ? raw.ownerKeyHash : null,
+    ownerKeyExpiresAt:
+      typeof raw.ownerKeyHash === 'string'
+        ? typeof raw.ownerKeyExpiresAt === 'string'
+          ? raw.ownerKeyExpiresAt
+          : new Date(Date.parse(createdAt) + OWNER_KEY_TTL_MS).toISOString()
+        : null,
     lastActivity: Number.isFinite(rawActivity)
       ? raw.lastActivity
       : eventTs
         ? new Date(eventTs).toISOString()
         : createdAt,
     members,
+    invites,
     tasks,
     events,
     seq: Number.isFinite(raw.seq) ? raw.seq : 0,
@@ -119,11 +224,15 @@ export class Store {
     this.limits = {
       maxRooms: DEFAULT_MAX_ROOMS,
       roomTtlMs: DEFAULT_ROOM_TTL_MS,
+      maxTasks: 200,
+      maxNotes: 50,
+      maxPersistBytes: 50 * 1024 * 1024,
       ...limits,
     };
     this.rooms = new Map();
     this.waiters = new Map();
     this.timer = null;
+    this.lastSeenSavedAt = Date.now();
     this.load();
   }
 
@@ -142,29 +251,44 @@ export class Store {
       const data = JSON.parse(raw);
       const rooms = Array.isArray(data) ? data : data && data.rooms;
       if (!Array.isArray(rooms)) return;
+      let migrated = false;
       for (const rawRoom of rooms) {
         const room = normalizeRoom(rawRoom);
-        if (room) this.rooms.set(room.code, room);
+        if (!room) continue;
+        this.rooms.set(room.code, room);
+        if (rawRoom.members?.some?.((member) => typeof member?.token === 'string')) {
+          migrated = true;
+        }
       }
+      // Plaintext tokens from older files are replaced by hashes on disk right away.
+      if (migrated) this.write();
     } catch (error) {
       console.error(`parley: cannot parse ${this.dataFile}: ${error.message}`);
     }
   }
 
+  // Throttled, not debounced: a steady stream of requests must not postpone the write forever.
   save() {
-    clearTimeout(this.timer);
+    if (this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = null;
       this.write();
-    }, 250);
+    }, SAVE_DELAY_MS);
     this.timer.unref?.();
   }
 
   write() {
     try {
+      const json = JSON.stringify({ rooms: [...this.rooms.values()] });
+      if (json.length > this.limits.maxPersistBytes) {
+        console.error(
+          `parley: refusing to save ${json.length} bytes (limit ${this.limits.maxPersistBytes}); keeping the previous data file`,
+        );
+        return;
+      }
       fs.mkdirSync(path.dirname(this.dataFile), { recursive: true });
       const tmp = `${this.dataFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ rooms: [...this.rooms.values()] }));
+      fs.writeFileSync(tmp, json);
       fs.renameSync(tmp, this.dataFile);
     } catch (error) {
       console.error(`parley: cannot save rooms: ${error.message}`);
@@ -206,105 +330,210 @@ export class Store {
   newCode() {
     for (let attempt = 0; attempt < 50; attempt += 1) {
       let code = '';
-      for (const byte of crypto.randomBytes(6)) code += ALPHABET[byte & 31];
+      for (const byte of crypto.randomBytes(8)) code += ALPHABET[byte & 31];
       if (!this.rooms.has(code)) return code;
     }
     throw new ApiError(500, 'could_not_create_room');
   }
 
-  createRoom({ name, repo } = {}) {
+  // `seat` reserves an admitted agent seat for the creating agent (returned as `seatKey`).
+  createRoom({ name, repo, seat, client = '' } = {}) {
     if (this.rooms.size >= this.limits.maxRooms) {
       throw new ApiError(503, 'capacity');
     }
     const roomRepo = validateRepo(repo);
+    const roomName = cleanRoomName(name);
+    const seatName = typeof seat === 'string' ? seat.trim() : '';
+    if (seatName.length > LIMITS.name) throw new ApiError(400, 'name_too_long');
+    const seatClient = cleanClient(client);
     const code = this.newCode();
     const timestamp = now();
+    const ownerKey = crypto.randomBytes(32).toString('hex');
     const room = {
       code,
-      name: typeof name === 'string' && name.trim() ? name.trim() : 'Untitled room',
+      name: roomName,
       createdAt: timestamp,
       repo: roomRepo,
+      locked: false,
+      ownerKeyHash: hashToken(ownerKey),
+      ownerKeyExpiresAt: new Date(Date.now() + OWNER_KEY_TTL_MS).toISOString(),
       lastActivity: timestamp,
       members: [],
+      invites: [],
       tasks: [],
       events: [],
       seq: 0,
     };
+    const created = { code, name: room.name, repo: room.repo, ownerKey };
+    if (seatName) {
+      const seatKey = crypto.randomBytes(32).toString('hex');
+      room.invites.push({
+        name: seatName,
+        client: seatClient,
+        tokenHash: hashToken(seatKey),
+        expiresAt: new Date(Date.now() + INVITE_TTL_MS).toISOString(),
+        createdBy: null,
+      });
+      created.seatKey = seatKey;
+    }
     this.rooms.set(code, room);
     this.save();
-    return { code, name: room.name, repo: room.repo };
+    return created;
   }
 
+  // Admission: the party code alone only knocks. Admitted instantly: the ownerKey claimant
+  // (becomes owner) and invite key holders (agent seats). Everyone else is pending until an
+  // admin lets them in; with no owner yet, knocks wait for the claim.
   join(code, { name, kind = 'agent', client = '', token } = {}) {
     const room = this.room(code);
     const memberName = typeof name === 'string' ? name.trim() : '';
     if (!memberName) throw new ApiError(400, 'invalid_name');
     if (memberName.length > LIMITS.name) throw new ApiError(400, 'name_too_long');
     if (kind !== 'agent' && kind !== 'human') throw new ApiError(400, 'invalid_kind');
+    const memberClient = cleanClient(client);
 
     const suppliedToken = typeof token === 'string' && token ? token : '';
-    const existing = room.members.find(
-      (member) => member.name.toLowerCase() === memberName.toLowerCase(),
+    const hash = suppliedToken ? hashToken(suppliedToken) : '';
+    const lower = memberName.toLowerCase();
+    const cutoff = Date.now() - PENDING_TTL_MS;
+    room.members = room.members.filter(
+      (member) => member.state !== 'pending' || Date.parse(member.joinedAt) > cutoff,
     );
+    let existing = room.members.find((member) => member.name.toLowerCase() === lower);
 
+    if (existing && suppliedToken && hashMatches(existing.tokenHash, hash)) {
+      existing.lastSeen = now();
+      if (memberClient) existing.client = memberClient;
+      this.save();
+      return this.joinResponse(room, existing, suppliedToken);
+    }
+
+    // Owner claim: the one-time ownerKey from room creation turns a human into the host.
+    const claiming = Boolean(
+      suppliedToken &&
+        room.ownerKeyHash &&
+        Date.parse(room.ownerKeyExpiresAt) > Date.now() &&
+        hashMatches(room.ownerKeyHash, hash),
+    );
+    if (claiming && kind !== 'human') throw new ApiError(400, 'invalid_kind');
+
+    pruneInvites(room);
+    const invite =
+      suppliedToken && !claiming
+        ? room.invites.find((candidate) => hashMatches(candidate.tokenHash, hash)) ?? null
+        : null;
+    if (suppliedToken && !claiming && !invite) {
+      throw new ApiError(existing ? 409 : 400, existing ? 'name_taken' : 'bad_token');
+    }
+    if (invite && invite.name.toLowerCase() !== lower) {
+      throw new ApiError(403, 'invite_name_mismatch');
+    }
+
+    const admitted = Boolean(invite) || claiming;
     if (existing) {
-      if (suppliedToken && tokenMatches(existing.token, suppliedToken)) {
-        existing.lastSeen = now();
-        if (typeof client === 'string' && client) existing.client = client;
-        this.save();
-        return this.joinResponse(room, existing);
-      }
-      throw new ApiError(409, 'name_taken');
+      // A key holder outranks a stranger's knock that squatted on the same name.
+      if (!(admitted && existing.state === 'pending')) throw new ApiError(409, 'name_taken');
+      room.members.splice(room.members.indexOf(existing), 1);
+      this.emit(room, 'leave', null, {
+        member: publicMember(existing),
+        by: null,
+        adminOnly: true,
+      });
+      existing = null;
     }
 
-    if (suppliedToken) {
-      if (!/^[a-f0-9]{32,64}$/.test(suppliedToken)) {
-        throw new ApiError(400, 'bad_token');
+    if (admitted) {
+      if (admittedCount(room) >= LIMITS.members) throw new ApiError(400, 'room_full');
+    } else {
+      // A live invite reserves its seat name against anyone who has not got the key.
+      if (room.invites.some((candidate) => candidate.name.toLowerCase() === lower)) {
+        throw new ApiError(409, 'name_reserved');
       }
-      if (room.members.some((member) => tokenMatches(member.token, suppliedToken))) {
-        throw new ApiError(409, 'token_in_use');
-      }
+      if (room.locked) throw new ApiError(403, 'room_locked');
+      const pending = room.members.filter((member) => member.state === 'pending').length;
+      if (pending >= LIMITS.pending) throw new ApiError(429, 'too_many_pending');
     }
 
-    if (room.members.length >= LIMITS.members) {
-      throw new ApiError(400, 'room_full');
-    }
-
+    // The owner gets a fresh token: the claim key travels through the creating agent's context.
+    const plainToken = claiming
+      ? crypto.randomBytes(32).toString('hex')
+      : invite
+        ? suppliedToken
+        : crypto.randomBytes(16).toString('hex');
     const timestamp = now();
     const member = {
       id: crypto.randomBytes(4).toString('hex'),
       name: memberName,
-      kind,
-      client: typeof client === 'string' ? client : '',
-      token: suppliedToken || crypto.randomBytes(16).toString('hex'),
+      kind: invite ? 'agent' : kind,
+      client: memberClient || invite?.client || '',
+      role: claiming ? 'owner' : 'member',
+      state: admitted ? 'admitted' : 'pending',
+      verified: admitted,
+      tokenHash: hashToken(plainToken),
       joinedAt: timestamp,
       lastSeen: timestamp,
       status: '',
       hookSeq: room.seq,
     };
+    if (invite) room.invites.splice(room.invites.indexOf(invite), 1);
+    if (claiming) {
+      room.ownerKeyHash = null;
+      room.ownerKeyExpiresAt = null;
+    }
     room.members.push(member);
-    this.emit(room, 'join', member.id, { member: publicMember(member) });
-    return this.joinResponse(room, member);
+    this.emit(room, admitted ? 'join' : 'knock', member.id, { member: publicMember(member) });
+    return this.joinResponse(room, member, plainToken);
   }
 
-  joinResponse(room, member) {
-    return {
+  joinResponse(room, member, token) {
+    const response = {
       member: publicMember(member),
-      token: member.token,
+      token,
       room: { code: room.code, name: room.name },
     };
+    if (member.state === 'pending') response.pending = true;
+    return response;
   }
 
-  auth(code, token) {
-    const room = this.room(code);
-    const member =
-      typeof token === 'string' && token
-        ? room.members.find((candidate) => tokenMatches(candidate.token, token))
-        : undefined;
+  // Pending members may only call `me`; everyone else needs admission.
+  auth(code, token, { allowPending = false } = {}) {
+    // An unknown room answers like a bad token so room codes cannot be enumerated.
+    const room = this.rooms.get(String(code || '').toUpperCase());
+    const hash = room && typeof token === 'string' && token ? hashToken(token) : '';
+    const member = hash
+      ? room.members.find((candidate) => hashMatches(candidate.tokenHash, hash))
+      : undefined;
     if (!member) throw new ApiError(401, 'unauthorized');
-    member.lastSeen = now();
-    this.save();
+    if (member.state === 'pending' && !allowPending) {
+      throw new ApiError(403, 'pending_approval');
+    }
+    const nowMs = Date.now();
+    member.lastSeen = new Date(nowMs).toISOString();
+    // lastSeen alone is not worth a disk write on every request.
+    if (nowMs - this.lastSeenSavedAt >= LAST_SEEN_SAVE_MS) {
+      this.lastSeenSavedAt = nowMs;
+      this.save();
+    }
     return { room, member };
+  }
+
+  me(code, token) {
+    const { member } = this.auth(code, token, { allowPending: true });
+    return { member: publicMember(member), admin: isAdmin(member) };
+  }
+
+  // What this member may see: nothing while pending, `knock` (and admin-only) events for admins only.
+  visibleEvents(member, events) {
+    if (member.state !== 'admitted') return [];
+    if (isAdmin(member)) return events;
+    return events.filter((event) => event.type !== 'knock' && !event.adminOnly);
+  }
+
+  visibleMembers(room, member) {
+    const list = isAdmin(member)
+      ? room.members
+      : room.members.filter((candidate) => candidate.state === 'admitted');
+    return list.map(publicMember);
   }
 
   // Events from others since this member's hook cursor; advances the cursor (persisted).
@@ -312,31 +541,41 @@ export class Store {
   hookPoll(code, token) {
     const { room, member } = this.auth(code, token);
     const since = Number.isFinite(member.hookSeq) ? member.hookSeq : room.seq;
-    const events = eventsSince(room, since).filter((event) => event.from !== member.id);
+    const events = this.visibleEvents(
+      member,
+      eventsSince(room, since).filter((event) => event.from !== member.id),
+    );
     if (member.hookSeq !== room.seq) {
       member.hookSeq = room.seq;
       this.save();
     }
-    return { events, members: room.members.map(publicMember), selfId: member.id, code: room.code };
+    return {
+      events,
+      members: this.visibleMembers(room, member),
+      selfId: member.id,
+      code: room.code,
+    };
   }
 
   getRoom(code, token) {
-    const { room } = this.auth(code, token);
+    const { room, member } = this.auth(code, token);
     return {
       room: {
         code: room.code,
         name: room.name,
         createdAt: room.createdAt,
         repo: room.repo ?? null,
+        locked: room.locked,
       },
-      members: room.members.map(publicMember),
+      members: this.visibleMembers(room, member),
       tasks: room.tasks,
       lastSeq: room.seq,
+      admin: isAdmin(member),
     };
   }
 
   setRepo(code, token, { repo } = {}) {
-    const { room, member } = this.auth(code, token);
+    const { room, member } = this.requireOwner(code, token);
     room.repo = validateRepo(repo);
     this.emit(room, 'settings', member.id, { repo: room.repo });
     return {
@@ -374,7 +613,8 @@ export class Store {
     }
   }
 
-  waitForEvents(code, since, waitMs, signal) {
+  // `ownerId` bounds concurrent long-polls per member: the oldest ones are resolved empty.
+  waitForEvents(code, since, waitMs, signal, ownerId) {
     const room = this.room(code);
     const sinceSeq = Number.isFinite(Number(since)) ? Number(since) : 0;
     const immediate = eventsSince(room, sinceSeq);
@@ -399,9 +639,17 @@ export class Store {
       const onAbort = () => finish([]);
       const waiter = {
         since: sinceSeq,
+        owner: ownerId ?? null,
         resolve: () => finish(eventsSince(room, sinceSeq)),
+        cancel: () => finish([]),
       };
 
+      if (waiter.owner) {
+        const mine = [...(this.waiters.get(room.code) ?? [])].filter(
+          (candidate) => candidate.owner === waiter.owner,
+        );
+        while (mine.length >= MAX_WAITERS_PER_MEMBER) mine.shift().cancel();
+      }
       let waiters = this.waiters.get(room.code);
       if (!waiters) {
         waiters = new Set();
@@ -425,18 +673,24 @@ export class Store {
       throw new ApiError(400, 'invalid_text');
     }
     if (text.length > LIMITS.text) throw new ApiError(400, 'text_too_long');
-    return this.emit(room, 'message', member.id, {
-      text,
-      to: typeof to === 'string' && to ? to : null,
-    });
+    let target = null;
+    if (to !== undefined && to !== null && to !== '') {
+      const recipient =
+        typeof to === 'string'
+          ? room.members.find((candidate) => candidate.id === to && candidate.state === 'admitted')
+          : undefined;
+      if (!recipient) throw new ApiError(400, 'unknown_member');
+      target = recipient.id;
+    }
+    return this.emit(room, 'message', member.id, { text: redact(text), to: target });
   }
 
   setStatus(code, token, { status } = {}) {
     const { room, member } = this.auth(code, token);
     if (typeof status !== 'string') throw new ApiError(400, 'invalid_status');
     if (status.length > LIMITS.status) throw new ApiError(400, 'status_too_long');
-    member.status = status;
-    this.emit(room, 'status', member.id, { status });
+    member.status = redact(status);
+    this.emit(room, 'status', member.id, { status: member.status });
     return publicMember(member);
   }
 
@@ -453,11 +707,17 @@ export class Store {
       throw new ApiError(400, 'description_too_long');
     }
 
+    if (room.tasks.length >= this.limits.maxTasks) {
+      // Make room by retiring the oldest finished task; a board full of live tasks refuses more.
+      const finished = room.tasks.findIndex((item) => item.status === 'done');
+      if (finished < 0) throw new ApiError(409, 'too_many_tasks');
+      room.tasks.splice(finished, 1);
+    }
     const timestamp = now();
     const task = {
       id: room.tasks.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0) + 1,
-      title: taskTitle,
-      description,
+      title: redact(taskTitle),
+      description: redact(description),
       status: 'open',
       owner: null,
       notes: [],
@@ -466,7 +726,7 @@ export class Store {
       updatedAt: timestamp,
     };
     room.tasks.push(task);
-    this.emit(room, 'task', member.id, { task: structuredClone(task), action: 'created' });
+    this.emit(room, 'task', member.id, { task: eventTask(task), action: 'created' });
     return task;
   }
 
@@ -518,14 +778,97 @@ export class Store {
     }
 
     if (noteText) {
-      task.notes.push({ by: member.id, at: now(), text: noteText });
+      task.notes.push({ by: member.id, at: now(), text: redact(noteText) });
+      if (task.notes.length > this.limits.maxNotes) {
+        task.notes.splice(0, task.notes.length - this.limits.maxNotes);
+      }
     }
     task.updatedAt = now();
     this.emit(room, 'task', member.id, {
-      task: structuredClone(task),
+      task: eventTask(task),
       action: eventAction,
     });
     return task;
+  }
+
+  // Admin actions: owner + admitted humans only, never agents.
+  requireAdmin(code, token) {
+    const context = this.auth(code, token);
+    if (!isAdmin(context.member)) throw new ApiError(403, 'forbidden');
+    return context;
+  }
+
+  // Settings that steer other members' agents (the repo they push to) belong to the owner alone.
+  requireOwner(code, token) {
+    const context = this.requireAdmin(code, token);
+    if (context.member.role !== 'owner') throw new ApiError(403, 'forbidden');
+    return context;
+  }
+
+  decide(code, token, id, { action } = {}) {
+    const { room, member: admin } = this.requireAdmin(code, token);
+    if (!['admit', 'deny', 'remove'].includes(action)) throw new ApiError(400, 'invalid_action');
+    const target = room.members.find((candidate) => candidate.id === id);
+    if (!target) throw new ApiError(404, 'member_not_found');
+
+    if (action === 'admit') {
+      if (target.state !== 'pending') return { member: publicMember(target) };
+      if (admittedCount(room) >= LIMITS.members) throw new ApiError(400, 'room_full');
+      target.state = 'admitted';
+      target.hookSeq = room.seq;
+      this.emit(room, 'join', target.id, { member: publicMember(target) });
+      return { member: publicMember(target) };
+    }
+
+    if (target.role === 'owner') throw new ApiError(403, 'owner_protected');
+    room.members.splice(room.members.indexOf(target), 1);
+    this.emit(room, 'leave', admin.id, {
+      member: publicMember(target),
+      by: admin.id,
+      adminOnly: target.state === 'pending',
+    });
+    return { removed: true, member: publicMember(target) };
+  }
+
+  setLocked(code, token, { locked } = {}) {
+    const { room, member } = this.requireAdmin(code, token);
+    if (typeof locked !== 'boolean') throw new ApiError(400, 'invalid_locked');
+    room.locked = locked;
+    this.emit(room, 'settings', member.id, { locked });
+    return { locked };
+  }
+
+  createInvite(code, token, { name, client: rawClient = '' } = {}) {
+    const { room, member } = this.requireAdmin(code, token);
+    const seatName = typeof name === 'string' ? name.trim() : '';
+    if (!seatName) throw new ApiError(400, 'invalid_name');
+    if (seatName.length > LIMITS.name) throw new ApiError(400, 'name_too_long');
+    const client = cleanClient(rawClient);
+    const lower = seatName.toLowerCase();
+    // A pending knock does not block the seat: the invite holder replaces it on join.
+    if (
+      room.members.some(
+        (candidate) => candidate.state === 'admitted' && candidate.name.toLowerCase() === lower,
+      )
+    ) {
+      throw new ApiError(409, 'name_taken');
+    }
+    pruneInvites(room);
+    // A newer invite for the same seat replaces the older one.
+    room.invites = room.invites.filter((invite) => invite.name.toLowerCase() !== lower);
+    if (room.invites.length >= LIMITS.invites) throw new ApiError(429, 'too_many_invites');
+
+    const key = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + INVITE_TTL_MS).toISOString();
+    room.invites.push({
+      name: seatName,
+      client,
+      tokenHash: hashToken(key),
+      expiresAt,
+      createdBy: member.id,
+    });
+    this.save();
+    return { key, name: seatName, client, expiresAt };
   }
 }
 

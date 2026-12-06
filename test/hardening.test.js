@@ -51,10 +51,10 @@ async function createRoom(base, body = { name: 'Project' }) {
   return created.body;
 }
 
-async function joinRoom(base, code, name) {
+async function joinRoom(base, code, name, ownerKey) {
   const joined = await call(base, `/api/rooms/${code}/join`, {
     method: 'POST',
-    body: { name, client: 'test' },
+    body: { name, client: 'test', kind: 'human', token: ownerKey },
   });
   assert.equal(joined.status, 200);
   return joined.body;
@@ -77,7 +77,7 @@ test('sets, validates, and clears the room repo with a settings event', async ()
     assert.equal(invalidCreate.body.error, 'invalid_repo');
 
     const { code } = created;
-    const alice = await joinRoom(relay.base, code, 'alice');
+    const alice = await joinRoom(relay.base, code, 'alice', created.ownerKey);
 
     const invalid = await call(relay.base, `/api/rooms/${code}/settings`, {
       method: 'POST',
@@ -143,8 +143,6 @@ test('rate-limits room creation per forwarded IP with Retry-After', async () => 
     });
     assert.equal(otherIp.status, 201);
 
-    const loopback = await call(relay.base, '/api/rooms', { method: 'POST', body: {} });
-    assert.equal(loopback.status, 201);
   } finally {
     await relay.close();
   }
@@ -175,42 +173,50 @@ test('the expiry sweep removes only rooms inactive past the TTL', async () => {
     assert.equal(relay.server.store.rooms.has(active.code), true);
 
     const gone = await call(relay.base, `/api/rooms/${old.code}`, { token: 'x'.repeat(32) });
-    assert.equal(gone.status, 404);
+    assert.equal(gone.status, 401);
   } finally {
     await relay.close();
   }
 });
 
-test('parley_set_repo works through createBridge with a live relay', async () => {
+test('parley_set_repo is host-only: agents get a clear error, the human can set it', async () => {
   const relay = await startRelay();
   const repo = 'git@github.com:acme/team.git';
   try {
-    const { code } = await createRoom(relay.base, { name: 'Bridge repo' });
+    const { code, ownerKey } = await createRoom(relay.base, { name: 'Bridge repo' });
+    const host = await joinRoom(relay.base, code, 'host', ownerKey);
+    const invite = await call(relay.base, `/api/rooms/${code}/invites`, {
+      method: 'POST',
+      token: host.token,
+      body: { name: 'alice', client: 'claude-code' },
+    });
     const bridge = createBridge({
       url: relay.base,
       fetchImpl: fetch,
       sessionFile: null,
-      room: '',
-      name: '',
+      room: code,
+      name: 'alice',
+      key: invite.body.key,
     });
-    await bridge.join({ code, name: 'alice', client: 'claude-code' });
+    await assert.rejects(
+      () => bridge.setRepo({ repo }),
+      /Only a human host can set the repo in the web UI/,
+    );
+    const denied = await call(relay.base, `/api/rooms/${code}/settings`, {
+      method: 'POST',
+      token: bridge.token,
+      body: { repo },
+    });
+    assert.equal(denied.status, 403);
 
-    const result = await bridge.setRepo({ repo });
-    assert.match(result, /Repo set to git@github\.com:acme\/team\.git\./);
-
-    const board = await bridge.room();
-    assert.match(board, /Repo: git@github\.com:acme\/team\.git/);
-
-    const events = await bridge.read();
-    assert.match(events, /repo set to git@github\.com:acme\/team\.git by alice/);
-
-    const snapshot = await call(relay.base, `/api/rooms/${code}`, { token: bridge.token });
-    assert.equal(snapshot.body.room.repo, repo);
-
-    await bridge.setRepo({ repo: '' });
-    const clearedBoard = await bridge.room();
-    assert.doesNotMatch(clearedBoard, /Repo:/);
-    assert.match(await bridge.read(), /repo cleared by alice/);
+    const set = await call(relay.base, `/api/rooms/${code}/settings`, {
+      method: 'POST',
+      token: host.token,
+      body: { repo },
+    });
+    assert.equal(set.status, 200);
+    assert.match(await bridge.room(), /Repo: git@github\.com:acme\/team\.git/);
+    assert.match(await bridge.read(), /repo set to git@github\.com:acme\/team\.git by host/);
   } finally {
     await relay.close();
   }

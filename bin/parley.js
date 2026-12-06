@@ -21,7 +21,14 @@ if (command === 'serve') {
     console.error(`Invalid port: ${port}`);
     process.exit(1);
   }
-  startServer({ port });
+  const server = startServer({ port });
+  // Throttled saves can lag a few hundred ms behind: flush so removals and used keys survive a redeploy.
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.once(signal, () => {
+      server.store.flush();
+      process.exit(0);
+    });
+  }
 } else if (command === 'mcp') {
   await import('../src/mcp.js');
 } else {

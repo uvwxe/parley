@@ -76,11 +76,22 @@ async function setupRoom(base, names) {
   assert.equal(created.status, 201);
   const code = created.body.code;
   const members = {};
-  for (const name of names) {
-    const joined = await call(base, `/api/rooms/${code}/join`, {
-      method: 'POST',
-      body: { name, client: 'test' },
-    });
+  // The first name is the human owner; the rest are agents seated through invite keys.
+  for (const [index, name] of names.entries()) {
+    const body = { name, client: 'test' };
+    if (index === 0) {
+      body.kind = 'human';
+      body.token = created.body.ownerKey;
+    } else {
+      const invite = await call(base, `/api/rooms/${code}/invites`, {
+        method: 'POST',
+        token: members[names[0]].token,
+        body: { name, client: 'test' },
+      });
+      assert.equal(invite.status, 201, `invite ${name}`);
+      body.token = invite.body.key;
+    }
+    const joined = await call(base, `/api/rooms/${code}/join`, { method: 'POST', body });
     assert.equal(joined.status, 200, `join ${name}`);
     members[name] = joined.body;
   }
@@ -95,7 +106,7 @@ test('creates a room and joins a member', async () => {
       body: { name: 'Pairing' },
     });
     assert.equal(created.status, 201);
-    assert.match(created.body.code, /^[A-HJ-NP-Z2-9]{6}$/);
+    assert.match(created.body.code, /^[A-HJ-NP-Z2-9]{8}$/);
     assert.equal(created.body.name, 'Pairing');
 
     const joined = await call(
@@ -103,7 +114,7 @@ test('creates a room and joins a member', async () => {
       `/api/rooms/${created.body.code.toLowerCase()}/join`,
       {
         method: 'POST',
-        body: { name: 'alice', kind: 'human', client: 'web' },
+        body: { name: 'alice', kind: 'human', client: 'web', token: created.body.ownerKey },
       },
     );
     assert.equal(joined.status, 200);
@@ -111,10 +122,13 @@ test('creates a room and joins a member', async () => {
     assert.equal(joined.body.room.name, 'Pairing');
     assert.equal(joined.body.member.name, 'alice');
     assert.equal(joined.body.member.kind, 'human');
+    assert.equal(joined.body.member.role, 'owner');
     assert.equal(joined.body.member.client, 'web');
     assert.equal(joined.body.member.online, true);
     assert.equal(joined.body.member.token, undefined);
-    assert.match(joined.body.token, /^[0-9a-f]{32}$/);
+    assert.notEqual(joined.body.token, created.body.ownerKey);
+    assert.match(joined.body.token, /^[0-9a-f]{64}$/);
+    assert.match(created.body.ownerKey, /^[0-9a-f]{64}$/);
   } finally {
     await testServer.cleanup();
   }
@@ -144,11 +158,17 @@ test('reconnects with a token and rejects a taken name', async () => {
   }
 });
 
-test('accepts a client-chosen token and reconnects with it', async () => {
+test('an invite key seats an agent and doubles as its reconnect token', async () => {
   const testServer = await makeTestServer();
-  const key = '0123456789abcdef'.repeat(2);
   try {
-    const { code } = await setupRoom(testServer.base, ['alice']);
+    const { code, members } = await setupRoom(testServer.base, ['alice']);
+    const invite = await call(testServer.base, `/api/rooms/${code}/invites`, {
+      method: 'POST',
+      token: members.alice.token,
+      body: { name: 'bob', client: 'codex' },
+    });
+    assert.equal(invite.status, 201);
+    const key = invite.body.key;
 
     const joined = await call(testServer.base, `/api/rooms/${code}/join`, {
       method: 'POST',
@@ -193,8 +213,8 @@ test('rejects malformed and already-used join tokens', async () => {
       method: 'POST',
       body: { name: 'bob', token: members.alice.token },
     });
-    assert.equal(reused.status, 409);
-    assert.equal(reused.body.error, 'token_in_use');
+    assert.equal(reused.status, 400);
+    assert.equal(reused.body.error, 'bad_token');
 
     const snapshot = await call(testServer.base, `/api/rooms/${code}`, {
       token: members.alice.token,
@@ -219,7 +239,7 @@ test('requires a valid token and returns 404 for unknown rooms', async () => {
     const unknown = await call(testServer.base, '/api/rooms/000000', {
       token: members.alice.token,
     });
-    assert.equal(unknown.status, 404);
+    assert.equal(unknown.status, 401);
 
     const unknownJoin = await call(testServer.base, '/api/rooms/000000/join', {
       method: 'POST',

@@ -3,7 +3,11 @@ const RECONNECT_DELAY_MS = 2000;
 const SNAPSHOT_INTERVAL_MS = 30000;
 
 const landingView = document.getElementById("landing");
+const pendingView = document.getElementById("pending");
+const pendingNameEl = document.getElementById("pending-name");
+const pendingStatusEl = document.getElementById("pending-status");
 const roomView = document.getElementById("room");
+const insecureBanner = document.getElementById("insecure-banner");
 const createForm = document.getElementById("create-form");
 const joinForm = document.getElementById("join-form");
 const createRoomName = document.getElementById("create-room-name");
@@ -11,6 +15,7 @@ const createRepo = document.getElementById("create-repo");
 const createName = document.getElementById("create-name");
 const joinCode = document.getElementById("join-code");
 const joinName = document.getElementById("join-name");
+const claimNote = document.getElementById("claim-note");
 const createError = document.getElementById("create-error");
 const joinError = document.getElementById("join-error");
 const landingNotice = document.getElementById("landing-notice");
@@ -27,6 +32,10 @@ const copyCodeButton = document.getElementById("copy-code");
 const connectionEl = document.getElementById("connection");
 const connectionText = document.getElementById("connection-text");
 const connectButton = document.getElementById("connect-open");
+const lockToggle = document.getElementById("lock-toggle");
+const knocksPanel = document.getElementById("knocks-panel");
+const knocksList = document.getElementById("knocks-list");
+const knocksCount = document.getElementById("knocks-count");
 const membersList = document.getElementById("members-list");
 const membersCount = document.getElementById("members-count");
 const feedEl = document.getElementById("feed");
@@ -43,15 +52,14 @@ const taskDesc = document.getElementById("task-desc");
 const taskError = document.getElementById("task-error");
 const connectDialog = document.getElementById("connect-dialog");
 const connectClose = document.getElementById("connect-close");
+const connectError = document.getElementById("connect-error");
 const dialogCode = document.getElementById("dialog-code");
 const dialogCopyCode = document.getElementById("dialog-copy-code");
 const snippetClaude = document.getElementById("snippet-claude");
-const snippetCodex = document.getElementById("snippet-codex");
 const snippetCodexToml = document.getElementById("snippet-codex-toml");
 const snippetClaudeHooks = document.getElementById("snippet-claude-hooks");
 const snippetCodexHooks = document.getElementById("snippet-codex-hooks");
 const copyClaudeButton = document.getElementById("copy-claude");
-const copyCodexButton = document.getElementById("copy-codex");
 const copyCodexTomlButton = document.getElementById("copy-codex-toml");
 const copyClaudeHooksButton = document.getElementById("copy-claude-hooks");
 const copyCodexHooksButton = document.getElementById("copy-codex-hooks");
@@ -75,17 +83,20 @@ const state = {
   room: null,
   members: new Map(),
   people: new Map(),
+  knocks: new Map(),
   tasks: new Map(),
   log: [],
   lastSeq: 0,
   controller: null,
   snapshotTimer: null,
   snapshotBusy: false,
+  pending: null,
 };
 
 const copyTimers = new WeakMap();
 let toastTimer = null;
 let connectKeys = null;
+let claimKey = null;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -107,7 +118,7 @@ function normalizeCode(value) {
   return String(value || "")
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, "")
-    .slice(0, 6);
+    .slice(0, 8);
 }
 
 function codeFromPath() {
@@ -118,6 +129,24 @@ function codeFromPath() {
   } catch {
     return normalizeCode(match[1]);
   }
+}
+
+function takeClaimKey() {
+  if (!location.hash.startsWith("#claim=")) return "";
+  const raw = location.hash.slice("#claim=".length);
+  let key = raw;
+  try {
+    key = decodeURIComponent(raw);
+  } catch {
+    key = raw;
+  }
+  history.replaceState(history.state, "", `${location.pathname}${location.search}`);
+  return key;
+}
+
+function clearClaim() {
+  claimKey = null;
+  claimNote.hidden = true;
 }
 
 function readStore(key) {
@@ -230,6 +259,10 @@ function errorMessage(error, fallback) {
     invalid_kind: "That member type is not valid.",
     room_full: "This room is full.",
     room_not_found: "That room could not be found.",
+    room_locked: "This room is locked.",
+    pending_approval: "Waiting for the host to let you in.",
+    too_many_pending: "Too many people are waiting to join. Try again in a bit.",
+    not_admin: "Only a human in the room can do that.",
     task_not_found: "That task no longer exists.",
     task_not_done: "Only a completed task can be reopened.",
     not_owner: "Only the task owner can do that.",
@@ -291,8 +324,105 @@ function isCurrent(session) {
   return state.active && state.session === session;
 }
 
-function showLanding({ prefillCode, notice } = {}) {
+function isAdmin() {
+  const me = state.me;
+  if (!me) return false;
+  return me.role === "owner" || (me.kind === "human" && me.state === "admitted");
+}
+
+function isPendingMember(member) {
+  return Boolean(member && member.state === "pending");
+}
+
+function stopPending() {
+  const pending = state.pending;
+  state.pending = null;
+  if (!pending) return;
+  pending.active = false;
+  if (pending.controller) pending.controller.abort();
+}
+
+function showPending(code, data) {
+  const token = data && data.token;
+  if (typeof token !== "string" || !token) {
+    throw new Error("The relay returned an invalid join response.");
+  }
+  leaveRoom();
+  const roomCode = normalizeCode((data.room && data.room.code) || code);
+  const member = data.member || {};
+  const name = member.name || "guest";
+  const pending = {
+    code: roomCode,
+    token,
+    name,
+    room: {
+      code: roomCode,
+      name: (data.room && data.room.name) || "",
+      locked: Boolean(data.room && data.room.locked),
+    },
+    active: true,
+    controller: new AbortController(),
+  };
+  state.session += 1;
+  state.pending = pending;
+  writeStore(tokenKey(roomCode), token);
+  writeStore(nameKey(roomCode), name);
+  writeStore("parley.name", name);
+
+  landingView.hidden = true;
   roomView.hidden = true;
+  pendingView.hidden = false;
+  pendingNameEl.textContent = name;
+  pendingStatusEl.textContent = "Still waiting…";
+  document.title = "Waiting — Parley";
+  setRoomUrl(roomCode);
+  void pendingLoop(pending);
+}
+
+async function pendingLoop(pending) {
+  while (pending.active && state.pending === pending) {
+    try {
+      const data = await api(`/api/rooms/${encodeURIComponent(pending.code)}/me?wait=25`, {
+        token: pending.token,
+        signal: pending.controller.signal,
+      });
+      if (!pending.active || state.pending !== pending) return;
+      const member = data && data.member;
+      if (!member) continue;
+      if (isPendingMember(member)) continue;
+
+      state.pending = null;
+      pending.active = false;
+      enterRoom(pending.code, { member, token: pending.token, room: pending.room });
+      return;
+    } catch (error) {
+      if (!pending.active || state.pending !== pending || error.name === "AbortError") return;
+      if (error.status === 401 || error.status === 404) {
+        stopPending();
+        removeStore(tokenKey(pending.code));
+        if (location.pathname.startsWith("/r/")) history.replaceState({}, "", "/");
+        showLanding({
+          prefillCode: pending.code,
+          notice: error.status === 404
+            ? "That room could not be found."
+            : "The host declined your request to join this room.",
+        });
+        return;
+      }
+      pendingStatusEl.textContent = "Connection lost — retrying…";
+      await sleep(RECONNECT_DELAY_MS);
+      if (pending.active && state.pending === pending) {
+        pendingStatusEl.textContent = "Still waiting…";
+      }
+    }
+  }
+}
+
+function showLanding({ prefillCode, notice } = {}) {
+  stopPending();
+  clearClaim();
+  roomView.hidden = true;
+  pendingView.hidden = true;
   closeConnectDialog();
   landingView.hidden = false;
   document.body.classList.remove("in-room");
@@ -320,12 +450,6 @@ function closeConnectDialog() {
   if (connectDialog.open) connectDialog.close();
 }
 
-function randomConnectKey() {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 function agentName(suffix) {
   const tail = `-${suffix}`;
   const slug = String((state.me && state.me.name) || "")
@@ -339,24 +463,23 @@ function agentName(suffix) {
   return `${slug || "agent"}${tail}`;
 }
 
-function connectUrl(name, client, key) {
+function connectUrl(name, client) {
   const query = new URLSearchParams({
     room: state.code || "",
     name,
     client,
-    key,
   });
   return `${location.origin}/mcp?${query.toString()}`;
 }
 
-// Hooks inject partner messages into the agent's context; the key is the same member token as the MCP url.
-function hookCommand(client, key, event, curl = "curl") {
-  const query = new URLSearchParams({ room: state.code || "", client, key, event });
-  return `${curl} -s -m 5 "${location.origin}/api/hook?${query.toString()}"`;
+// Hooks inject partner messages into the agent's context. The key travels in the Authorization header, never the URL.
+function hookCommand(key, event, curl = "curl") {
+  const query = new URLSearchParams({ room: state.code || "", event });
+  return `${curl} -s -H "Authorization: Bearer ${key}" "${location.origin}/api/hook?${query.toString()}"`;
 }
 
 function claudeHooksConfig(key) {
-  const hook = (event) => [{ hooks: [{ type: "command", command: hookCommand("claude-code", key, event) }] }];
+  const hook = (event) => [{ hooks: [{ type: "command", command: hookCommand(key, event) }] }];
   return JSON.stringify({ hooks: { UserPromptSubmit: hook("UserPromptSubmit"), PostToolUse: hook("PostToolUse") } }, null, 2);
 }
 
@@ -366,35 +489,97 @@ function codexHooksConfig(key) {
       `[[hooks.${event}]]`,
       `[[hooks.${event}.hooks]]`,
       `type = "command"`,
-      `command = '${hookCommand("codex", key, event)}'`,
-      `commandWindows = '${hookCommand("codex", key, event, "curl.exe")}'`,
+      `command = '${hookCommand(key, event)}'`,
+      `commandWindows = '${hookCommand(key, event, "curl.exe")}'`,
     ].join("\n"))
     .join("\n\n");
 }
 
-function openConnectDialog() {
-  connectKeys = { claude: randomConnectKey(), codex: randomConnectKey() };
-  updateSetup();
-  if (!connectDialog.open) connectDialog.showModal();
+function setSetupSnippets(text) {
+  snippetClaude.textContent = text;
+  snippetCodexToml.textContent = text;
+  snippetClaudeHooks.textContent = text;
+  snippetCodexHooks.textContent = text;
+}
+
+function renderConnectCode() {
+  const code = state.code || "";
+  roomCodeEl.textContent = code;
+  dialogCode.textContent = code;
 }
 
 function updateSetup() {
-  const code = state.code || "";
-  if (!connectKeys) {
-    connectKeys = { claude: randomConnectKey(), codex: randomConnectKey() };
-  }
-  const claudeUrl = connectUrl(agentName("claude"), "claude-code", connectKeys.claude);
-  const codexUrl = connectUrl(agentName("codex"), "codex", connectKeys.codex);
-
-  snippetClaude.textContent = `claude mcp add --transport http parley "${claudeUrl}"`;
-  snippetCodex.textContent = `codex mcp add parley --url "${codexUrl}"`;
-  snippetCodexToml.textContent = `[mcp_servers.parley]\nurl = "${codexUrl}"`;
-  snippetClaudeHooks.textContent = claudeHooksConfig(connectKeys.claude);
-  snippetCodexHooks.textContent = codexHooksConfig(connectKeys.codex);
+  renderConnectCode();
   dialogTellText.textContent = `Then tell your agent: "${AGENT_INSTRUCTION}"`;
+  if (!connectKeys) return;
 
-  roomCodeEl.textContent = code;
-  dialogCode.textContent = code;
+  const key = connectKeys.claude.key;
+  const codexKey = connectKeys.codex.key;
+  const claudeUrl = connectUrl(connectKeys.claude.name, "claude-code");
+  const codexUrl = connectUrl(connectKeys.codex.name, "codex");
+
+  snippetClaude.textContent =
+    `claude mcp add --transport http parley "${claudeUrl}" --header "Authorization: Bearer ${key}"`;
+  snippetCodexToml.textContent =
+    `[mcp_servers.parley]\nurl = "${codexUrl}"\nhttp_headers = { Authorization = "Bearer ${codexKey}" }`;
+  snippetClaudeHooks.textContent = claudeHooksConfig(key);
+  snippetCodexHooks.textContent = codexHooksConfig(codexKey);
+}
+
+async function openConnectDialog() {
+  connectKeys = null;
+  setFormError(connectError, "");
+  renderConnectCode();
+  setSetupSnippets("Requesting agent seats…");
+  if (!connectDialog.open) connectDialog.showModal();
+
+  if (!isAdmin()) {
+    setSetupSnippets("");
+    setFormError(connectError, "Only a human in the room can create agent seats");
+    return;
+  }
+
+  const code = state.code;
+  const session = state.session;
+  const claudeName = agentName("claude");
+  const codexName = agentName("codex");
+  try {
+    const [claudeInvite, codexInvite] = await Promise.all([
+      roomRequest("/invites", {
+        method: "POST",
+        body: { name: claudeName, client: "claude-code" },
+      }),
+      roomRequest("/invites", {
+        method: "POST",
+        body: { name: codexName, client: "codex" },
+      }),
+    ]);
+    if (!state.active || state.session !== session || state.code !== code || !connectDialog.open) return;
+    if (
+      !claudeInvite ||
+      !codexInvite ||
+      typeof claudeInvite.key !== "string" ||
+      typeof codexInvite.key !== "string"
+    ) {
+      throw new Error("The relay returned invalid invite keys.");
+    }
+    connectKeys = {
+      claude: { key: claudeInvite.key, name: claudeInvite.name || claudeName },
+      codex: { key: codexInvite.key, name: codexInvite.name || codexName },
+    };
+    setFormError(connectError, "");
+    updateSetup();
+  } catch (error) {
+    if (!state.active || state.session !== session || error.name === "AbortError" || !connectDialog.open) return;
+    connectKeys = null;
+    setSetupSnippets("");
+    setFormError(
+      connectError,
+      error.status === 403
+        ? "Only a human in the room can create agent seats"
+        : errorMessage(error, "Could not create agent seats. Try again."),
+    );
+  }
 }
 
 function repoLabel(value) {
@@ -406,6 +591,7 @@ function repoLabel(value) {
 }
 
 function setRepoEditing(editing) {
+  if (!isAdmin()) return;
   repoForm.hidden = !editing;
   repoEdit.hidden = editing;
   setFormError(repoError, "");
@@ -417,6 +603,7 @@ function setRepoEditing(editing) {
 
 function renderRoomRepo() {
   const repo = state.room && typeof state.room.repo === "string" ? state.room.repo.trim() : "";
+  const editable = isAdmin();
   const label = repoLabel(repo);
   if (repo.startsWith("https://")) {
     repoLink.href = repo;
@@ -435,13 +622,26 @@ function renderRoomRepo() {
     repoLink.removeAttribute("href");
     repoText.hidden = true;
   }
+  repoEdit.hidden = !editable || !repoForm.hidden;
+  if (!editable) {
+    repoForm.hidden = true;
+    setFormError(repoError, "");
+  }
   repoEdit.textContent = repo ? "Edit" : "Set repo";
 }
 
 function renderRoomHeader() {
   const roomLabel = state.room && state.room.name ? state.room.name : "Room";
+  const locked = Boolean(state.room && state.room.locked);
   roomNameEl.textContent = roomLabel;
   roomCodeEl.textContent = state.code || "";
+  lockToggle.hidden = !isAdmin();
+  lockToggle.textContent = locked ? "Unlock room" : "Lock room";
+  lockToggle.setAttribute("aria-pressed", locked ? "true" : "false");
+  lockToggle.classList.toggle("is-locked", locked);
+  lockToggle.title = locked
+    ? "New joins are blocked. Unlock to let people knock again."
+    : "Block new joins until you unlock the room.";
   renderRoomRepo();
   document.title = state.room && state.room.name
     ? `${state.room.name} — Parley`
@@ -465,7 +665,7 @@ function handleAuthLoss(message) {
 
 function handleFatalRoomError(error) {
   if (error.status === 401) {
-    handleAuthLoss("Your session expired. Join this room again.");
+    handleAuthLoss("Room not found or access revoked");
     return true;
   }
   if (error.status === 404) {
@@ -497,7 +697,7 @@ function isOnline(member) {
 }
 
 function renderMembers() {
-  const members = getSortedMembers();
+  const members = getSortedMembers().filter((member) => !isPendingMember(member));
   membersCount.textContent = String(members.length);
   membersList.replaceChildren();
 
@@ -529,9 +729,70 @@ function renderMembers() {
     item.append(
       el("p", `member-status${status ? "" : " is-empty"}`, status || "No status yet"),
     );
+
+    if (isAdmin() && state.me && member.id !== state.me.id && member.role !== "owner") {
+      const actions = el("div", "member-actions");
+      const remove = el("button", "btn btn-secondary btn-small member-remove", "Remove");
+      remove.type = "button";
+      remove.dataset.memberId = String(member.id);
+      remove.dataset.memberAction = "remove";
+      remove.setAttribute("aria-label", `Remove ${member.name || "member"} from the room`);
+      actions.append(remove);
+      item.append(actions);
+    }
+
     fragment.append(item);
   }
   membersList.append(fragment);
+}
+
+function renderKnocks() {
+  const knocks = [...state.knocks.values()].sort((a, b) => {
+    const aJoined = Date.parse(a.joinedAt) || 0;
+    const bJoined = Date.parse(b.joinedAt) || 0;
+    if (aJoined !== bJoined) return aJoined - bJoined;
+    return String(a.name || "").localeCompare(String(b.name || ""));
+  });
+  if (!isAdmin() || !knocks.length) {
+    knocksPanel.hidden = true;
+    knocksList.replaceChildren();
+    knocksCount.textContent = "0";
+    return;
+  }
+
+  knocksPanel.hidden = false;
+  knocksCount.textContent = String(knocks.length);
+  const fragment = document.createDocumentFragment();
+  for (const member of knocks) {
+    const item = el("li", "knock");
+    const top = el("div", "knock-top");
+    top.append(el("span", "knock-name", member.name || "Unnamed"));
+    const kind = member.kind === "agent" ? "agent" : "human";
+    top.append(el("span", `badge badge-${kind}`, kind));
+    item.append(top);
+    if (member.client) item.append(el("span", "knock-client", member.client));
+    if (member.verified === false) {
+      item.append(
+        el("span", "knock-unverified", "Unverified — not from an invite link"),
+      );
+    }
+
+    const actions = el("div", "knock-actions");
+    const admit = el("button", "btn btn-primary btn-small", "Admit");
+    admit.type = "button";
+    admit.dataset.memberId = String(member.id);
+    admit.dataset.memberAction = "admit";
+    admit.setAttribute("aria-label", `Admit ${member.name || "member"} to the room`);
+    const deny = el("button", "btn btn-secondary btn-small", "Deny");
+    deny.type = "button";
+    deny.dataset.memberId = String(member.id);
+    deny.dataset.memberAction = "deny";
+    deny.setAttribute("aria-label", `Deny ${member.name || "member"}`);
+    actions.append(admit, deny);
+    item.append(actions);
+    fragment.append(item);
+  }
+  knocksList.replaceChildren(fragment);
 }
 
 function renderMentionOptions() {
@@ -688,7 +949,7 @@ function buildMessageItem(event) {
 }
 
 function buildSystemItem(event) {
-  const type = event.type === "join" || event.type === "status" || event.type === "settings"
+  const type = event.type === "join" || event.type === "status" || event.type === "settings" || event.type === "leave"
     ? event.type
     : "misc";
   const row = el("div", `feed-item feed-event feed-${type}`);
@@ -718,7 +979,21 @@ function buildSystemItem(event) {
     }
   } else if (event.type === "settings") {
     text.append(el("strong", null, name));
-    text.append(document.createTextNode(" set the shared repo"));
+    if (typeof event.locked === "boolean") {
+      text.append(document.createTextNode(event.locked ? " locked the room" : " unlocked the room"));
+    } else {
+      text.append(document.createTextNode(" set the shared repo"));
+    }
+  } else if (event.type === "leave") {
+    const leaving = event.member || member;
+    text.append(el("strong", null, (leaving && leaving.name) || name));
+    if (event.by !== null && event.by !== undefined) {
+      const by = state.people.get(event.by);
+      text.append(document.createTextNode(" was removed by "));
+      text.append(el("strong", null, (by && by.name) || "a host"));
+    } else {
+      text.append(document.createTextNode(" left the room"));
+    }
   } else {
     text.append(el("strong", null, name));
     text.append(document.createTextNode(event.type ? ` · ${event.type}` : " · room update"));
@@ -798,10 +1073,22 @@ function rememberEvent(event) {
 function applyEvent(event, render) {
   if (!event || typeof event !== "object") return;
 
+  if (event.type === "knock") {
+    if (event.member && event.member.id) {
+      if (isAdmin()) state.knocks.set(event.member.id, { ...event.member });
+      if (render) renderKnocks();
+    }
+    return;
+  }
+
   if (event.type === "join" && event.member && event.member.id) {
     const member = { ...event.member };
     state.people.set(member.id, member);
     state.members.set(member.id, member);
+    state.knocks.delete(member.id);
+  } else if (event.type === "leave" && event.member && event.member.id) {
+    state.members.delete(event.member.id);
+    state.knocks.delete(event.member.id);
   } else if (event.type === "status" && event.from !== null && event.from !== undefined) {
     const existing = state.people.get(event.from);
     if (existing) {
@@ -812,9 +1099,12 @@ function applyEvent(event, render) {
   } else if (event.type === "task" && event.task && event.task.id !== undefined) {
     state.tasks.set(event.task.id, event.task);
   } else if (event.type === "settings") {
+    const patch = {};
+    if (typeof event.repo === "string") patch.repo = event.repo;
+    if (typeof event.locked === "boolean") patch.locked = event.locked;
     state.room = {
       ...(state.room || {}),
-      repo: typeof event.repo === "string" ? event.repo : "",
+      ...patch,
     };
   }
 
@@ -824,6 +1114,11 @@ function applyEvent(event, render) {
   if (event.type === "join") {
     renderMembers();
     renderMentionOptions();
+    renderKnocks();
+  } else if (event.type === "leave") {
+    renderMembers();
+    renderMentionOptions();
+    renderKnocks();
   } else if (event.type === "status") {
     renderMembers();
   } else if (event.type === "settings") {
@@ -841,12 +1136,26 @@ function applySnapshot(snapshot) {
   }
 
   const members = new Map();
+  const pendingMembers = [];
   for (const member of Array.isArray(snapshot.members) ? snapshot.members : []) {
     if (!member || !member.id) continue;
+    if (isPendingMember(member)) {
+      pendingMembers.push(member);
+      continue;
+    }
     members.set(member.id, member);
     state.people.set(member.id, member);
+    if (state.me && member.id === state.me.id) {
+      state.me = { ...state.me, ...member };
+    }
+  }
+  for (const member of Array.isArray(snapshot.pending) ? snapshot.pending : []) {
+    if (member && member.id) pendingMembers.push(member);
   }
   state.members = members;
+  if (pendingMembers.length || Array.isArray(snapshot.pending)) {
+    state.knocks = new Map(pendingMembers.map((member) => [member.id, member]));
+  }
 
   const tasks = new Map();
   for (const task of Array.isArray(snapshot.tasks) ? snapshot.tasks : []) {
@@ -891,6 +1200,7 @@ async function refreshSnapshot(session) {
     applySnapshot(snapshot);
     renderRoomHeader();
     renderMembers();
+    renderKnocks();
     renderMentionOptions();
     renderTasks();
   } catch (error) {
@@ -936,6 +1246,7 @@ async function bootRoom(session) {
 
   if (!isCurrent(session)) return;
   renderMembers();
+  renderKnocks();
   renderMentionOptions();
   renderTasks();
   renderFeedFromLog();
@@ -947,6 +1258,7 @@ async function bootRoom(session) {
 }
 
 function leaveRoom() {
+  stopPending();
   state.active = false;
   state.session += 1;
   if (state.controller) {
@@ -958,8 +1270,12 @@ function leaveRoom() {
     state.snapshotTimer = null;
   }
   roomView.hidden = true;
+  pendingView.hidden = true;
   state.inRoom = false;
   closeConnectDialog();
+  connectKeys = null;
+  setSetupSnippets("");
+  setFormError(connectError, "");
   repoForm.hidden = true;
   repoEdit.hidden = false;
   setFormError(repoError, "");
@@ -972,9 +1288,13 @@ function leaveRoom() {
   state.room = null;
   state.members = new Map();
   state.people = new Map();
+  state.knocks = new Map();
   state.tasks = new Map();
   state.log = [];
   state.lastSeq = 0;
+  knocksPanel.hidden = true;
+  knocksList.replaceChildren();
+  knocksCount.textContent = "0";
   feedEl.replaceChildren();
   membersList.replaceChildren();
   taskGroups.replaceChildren();
@@ -985,6 +1305,7 @@ function enterRoom(code, data, { created = false, repo = "" } = {}) {
     throw new Error("The relay returned an invalid join response.");
   }
 
+  clearClaim();
   leaveRoom();
   state.session += 1;
   const session = state.session;
@@ -1000,10 +1321,12 @@ function enterRoom(code, data, { created = false, repo = "" } = {}) {
     code: roomCode,
     name: (data.room && data.room.name) || "",
     repo: data.room && typeof data.room.repo === "string" ? data.room.repo : repo,
+    locked: Boolean(data.room && data.room.locked),
   };
   state.controller = new AbortController();
   state.members = new Map([[member.id, member]]);
   state.people = new Map([[member.id, member]]);
+  state.knocks = new Map();
   state.tasks = new Map();
   state.log = [];
   state.lastSeq = 0;
@@ -1024,8 +1347,10 @@ function enterRoom(code, data, { created = false, repo = "" } = {}) {
   autosizeMessage();
 
   renderRoomHeader();
+  connectKeys = null;
   updateSetup();
   renderMembers();
+  renderKnocks();
   renderTasks();
   renderMentionOptions();
   renderFeedFromLog();
@@ -1046,14 +1371,19 @@ async function restoreSession(code, token, name) {
       body: { name, kind: "human", client: "web", token },
     });
     if (codeFromPath() !== code) return;
-    enterRoom(code, data);
+    if (data && (data.pending === true || (data.member && data.member.state === "pending"))) {
+      showPending(code, data);
+    } else {
+      enterRoom(code, data);
+    }
   } catch (error) {
     const fatal = error.status === 401 || error.status === 404 || error.status === 409;
     if (fatal) removeStore(tokenKey(code));
     if (codeFromPath() === code) {
       let notice = "Could not reach the relay. Join again when you are back online.";
       if (error.status === 404) notice = "That room could not be found.";
-      else if (error.status === 401 || error.status === 409) {
+      else if (error.status === 401) notice = "Room not found or access revoked";
+      else if (error.status === 409) {
         notice = "Your previous session could not be restored. Join with your name.";
       }
       showLanding({ prefillCode: code, notice });
@@ -1085,18 +1415,22 @@ async function handleCreate(event) {
       method: "POST",
       body,
     });
-    if (!room || typeof room.code !== "string") {
+    if (!room || typeof room.code !== "string" || typeof room.ownerKey !== "string" || !room.ownerKey) {
       throw new Error("The relay returned no room code.");
     }
     createdCode = room.code;
     const data = await api(`/api/rooms/${encodeURIComponent(room.code)}/join`, {
       method: "POST",
-      body: { name, kind: "human", client: "web" },
+      body: { name, kind: "human", client: "web", token: room.ownerKey },
     });
-    enterRoom(room.code, data, {
-      created: true,
-      repo: typeof room.repo === "string" ? room.repo : "",
-    });
+    if (data && (data.pending === true || (data.member && data.member.state === "pending"))) {
+      showPending(room.code, data);
+    } else {
+      enterRoom(room.code, data, {
+        created: true,
+        repo: typeof room.repo === "string" ? room.repo : "",
+      });
+    }
   } catch (error) {
     if (createdCode) {
       joinCode.value = normalizeCode(createdCode);
@@ -1111,7 +1445,7 @@ async function handleCreate(event) {
 
 async function handleRepoSubmit(event) {
   event.preventDefault();
-  if (!state.active) return;
+  if (!state.active || !isAdmin()) return;
 
   const repo = repoInput.value.trim();
   if (!repo) {
@@ -1154,8 +1488,8 @@ async function handleJoin(event) {
 
   const code = normalizeCode(joinCode.value);
   const name = joinName.value.trim();
-  if (code.length !== 6) {
-    setFormError(joinError, "Party codes are 6 characters. Check the code and try again.");
+  if (code.length !== 6 && code.length !== 8) {
+    setFormError(joinError, "Party codes are 8 characters (older rooms have 6). Check the code and try again.");
     joinCode.focus();
     return;
   }
@@ -1168,7 +1502,11 @@ async function handleJoin(event) {
   const body = { name, kind: "human", client: "web" };
   const savedToken = readStore(tokenKey(code));
   const savedName = readStore(nameKey(code));
-  if (savedToken && (!savedName || savedName === name)) body.token = savedToken;
+  if (claimKey) {
+    body.token = claimKey;
+  } else if (savedToken && (!savedName || savedName === name)) {
+    body.token = savedToken;
+  }
 
   state.busyJoin = true;
   setLandingNotice("");
@@ -1180,20 +1518,30 @@ async function handleJoin(event) {
       method: "POST",
       body,
     });
-    enterRoom(code, data);
+    clearClaim();
+    if (data && (data.pending === true || (data.member && data.member.state === "pending"))) {
+      showPending(code, data);
+    } else {
+      enterRoom(code, data);
+    }
   } catch (error) {
     if (error.status === 404) {
+      clearClaim();
       setFormError(joinError, "No room with that code. Check it and try again.");
     } else if (error.status === 409) {
-      if (body.token) {
+      if (body.token && !claimKey) {
         removeStore(tokenKey(code));
         setFormError(joinError, "Your previous session expired and that name is taken. Pick another name.");
       } else {
         setFormError(joinError, "That name is already in this room. Pick another name.");
       }
     } else if (error.status === 401) {
+      clearClaim();
       removeStore(tokenKey(code));
-      setFormError(joinError, "Your session expired. Try again.");
+      setFormError(joinError, "Room not found or access revoked");
+    } else if (error.status === 400 && claimKey && error.data && error.data.error === "bad_token") {
+      clearClaim();
+      setFormError(joinError, "This claim link is not valid. Ask the host for a new one.");
     } else {
       setFormError(joinError, errorMessage(error, "Could not join the room."));
     }
@@ -1318,6 +1666,73 @@ async function runTaskAction(taskId, action, button) {
   }
 }
 
+function deleteMapEntry(map, id) {
+  if (map.has(id)) {
+    map.delete(id);
+    return;
+  }
+  for (const key of map.keys()) {
+    if (String(key) === String(id)) {
+      map.delete(key);
+      return;
+    }
+  }
+}
+
+async function runMemberAction(memberId, action, button) {
+  if (!state.active || !isAdmin()) return;
+  button.disabled = true;
+  try {
+    await roomRequest(`/members/${encodeURIComponent(memberId)}`, {
+      method: "POST",
+      body: { action },
+    });
+    if (!state.active) return;
+    if (action === "admit" || action === "deny") deleteMapEntry(state.knocks, memberId);
+    if (action === "remove" || action === "deny") deleteMapEntry(state.members, memberId);
+    renderMembers();
+    renderMentionOptions();
+    renderKnocks();
+    void refreshSnapshot(state.session);
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    showToast(errorMessage(error, "Could not update that member."));
+  } finally {
+    if (button.isConnected) button.disabled = false;
+  }
+}
+
+async function toggleRoomLock() {
+  if (!state.active || !isAdmin()) return;
+  const locked = !(state.room && state.room.locked);
+  const restore = withBusy(lockToggle, locked ? "Locking…" : "Unlocking…");
+  try {
+    const data = await roomRequest("/lock", { method: "POST", body: { locked } });
+    if (!state.active) return;
+    const room = data && typeof data.room === "object" ? data.room : null;
+    state.room = {
+      ...(state.room || {}),
+      ...(room || {}),
+      code: state.code,
+      locked: room && typeof room.locked === "boolean" ? room.locked : locked,
+    };
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    showToast(errorMessage(error, "Could not change the lock."));
+  } finally {
+    restore();
+    if (state.active) renderRoomHeader();
+  }
+}
+
 function flashCopy(button) {
   if (!button.dataset.copyLabel) button.dataset.copyLabel = button.textContent;
   if (!button.dataset.copyAria && button.hasAttribute("aria-label")) {
@@ -1416,6 +1831,26 @@ function bindEvents() {
     void runTaskAction(button.dataset.taskId, button.dataset.action, button);
   });
 
+  membersList.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const button = target.closest("button[data-member-id]");
+    if (!button) return;
+    void runMemberAction(button.dataset.memberId, button.dataset.memberAction, button);
+  });
+
+  knocksList.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const button = target.closest("button[data-member-id]");
+    if (!button) return;
+    void runMemberAction(button.dataset.memberId, button.dataset.memberAction, button);
+  });
+
+  lockToggle.addEventListener("click", () => {
+    void toggleRoomLock();
+  });
+
   copyCodeButton.addEventListener("click", () => {
     void copyToClipboard(state.code || "", copyCodeButton);
   });
@@ -1424,9 +1859,6 @@ function bindEvents() {
   });
   copyClaudeButton.addEventListener("click", () => {
     void copyToClipboard(snippetClaude.textContent, copyClaudeButton);
-  });
-  copyCodexButton.addEventListener("click", () => {
-    void copyToClipboard(snippetCodex.textContent, copyCodexButton);
   });
   copyCodexTomlButton.addEventListener("click", () => {
     void copyToClipboard(snippetCodexToml.textContent, copyCodexTomlButton);
@@ -1441,17 +1873,29 @@ function bindEvents() {
     void copyToClipboard(AGENT_INSTRUCTION, copyTellButton);
   });
 
-  connectButton.addEventListener("click", openConnectDialog);
+  connectButton.addEventListener("click", () => {
+    void openConnectDialog();
+  });
   connectClose.addEventListener("click", closeConnectDialog);
   connectDialog.addEventListener("click", (event) => {
     if (event.target === connectDialog) connectDialog.close();
   });
   connectDialog.addEventListener("close", () => {
+    if (connectDialog.open) return;
+    connectKeys = null;
+    setSetupSnippets("");
+    setFormError(connectError, "");
     if (state.inRoom && !roomView.hidden) connectButton.focus();
   });
 
   window.addEventListener("popstate", () => {
     const code = codeFromPath();
+    if (state.pending) {
+      const pendingCode = state.pending.code;
+      stopPending();
+      showLanding({ prefillCode: code || pendingCode });
+      return;
+    }
     if (state.inRoom) {
       if (code && code === state.code) return;
       const previous = state.code;
@@ -1464,7 +1908,14 @@ function bindEvents() {
 }
 
 function init() {
+  const claim = takeClaimKey();
   bindEvents();
+  insecureBanner.hidden = !(
+    location.protocol === "http:"
+    && location.hostname !== "localhost"
+    && location.hostname !== "127.0.0.1"
+  );
+  renderConnectCode();
 
   const code = codeFromPath();
   const lastName = readStore("parley.name");
@@ -1477,7 +1928,10 @@ function init() {
     if (name) joinName.value = name;
     const token = readStore(tokenKey(code));
     showLanding({ prefillCode: code });
-    if (token && name) {
+    if (claim) {
+      claimKey = claim;
+      claimNote.hidden = false;
+    } else if (token && name) {
       void restoreSession(code, token, name);
     }
   } else {

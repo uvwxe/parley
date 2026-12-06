@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { createBridge, createMcpServer, formatEvent } from './mcp.js';
+import { createBridge, createMcpServer, formatEvent, wrapUntrusted } from './mcp.js';
 import { ApiError, createStore } from './store.js';
 
 const MAX_BODY = 64 * 1024;
@@ -13,23 +14,34 @@ const MCP_SWEEP_MS = 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOOK_MAX_LINES = 20;
 const HOOK_MAX_LINE = 400;
+const HOOK_LOG_INTERVAL_MS = 60 * 1000;
 const PUBLIC_DIR = path.resolve(fileURLToPath(new URL('../public/', import.meta.url)));
 
 const DEFAULT_LIMITS = {
   createPerHour: 10,
+  createPerDay: 20,
   joinPerHour: 60,
   writesPerMinute: 600,
+  readsPerMinute: 300,
   maxRooms: 5000,
   maxMcpSessions: 500,
+  maxMcpSessionsPerIp: 10,
   mcpIdleMs: MCP_IDLE_MS,
   roomTtlMs: 30 * DAY_MS,
 };
 
 const RATE_WINDOWS = {
   create: { limit: 'createPerHour', windowMs: 60 * 60 * 1000 },
+  createDay: { limit: 'createPerDay', windowMs: DAY_MS },
   join: { limit: 'joinPerHour', windowMs: 60 * 60 * 1000 },
   write: { limit: 'writesPerMinute', windowMs: 60 * 1000 },
+  read: { limit: 'readsPerMinute', windowMs: 60 * 1000 },
 };
+
+const INTERNAL_HEADER = 'x-parley-internal';
+const CLIENT_IP_HEADER = 'x-parley-client-ip';
+const CSP =
+  "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -57,14 +69,18 @@ export function createServer({ dataFile, limits = {}, trustProxy } = {}) {
   const context = {
     server: null,
     sessions,
+    opening: [],
+    hookLog: { at: 0, suppressed: 0 },
     limits: config,
     trustProxy: trustProxy ?? process.env.PARLEY_TRUST_PROXY === '1',
     rate,
+    internalSecret: crypto.randomBytes(24).toString('hex'),
   };
   const expired = store.sweepInactive();
   if (expired) console.error(`parley: removed ${expired} inactive room(s)`);
 
   const server = http.createServer((req, res) => {
+    setSecurityHeaders(res);
     handle(req, res, store, context).catch((error) => fail(res, error));
   });
   context.server = server;
@@ -78,16 +94,14 @@ export function createServer({ dataFile, limits = {}, trustProxy } = {}) {
       sessions.delete(sessionId);
       Promise.resolve(entry.server.close()).catch(() => {});
     }
-  }, MCP_SWEEP_MS);
-  sweep.unref?.();
-
-  const daily = setInterval(() => {
-    store.sweepInactive();
     const timestamp = Date.now();
     for (const [key, entry] of rate) {
       if (entry.resetAt <= timestamp) rate.delete(key);
     }
-  }, DAY_MS);
+  }, MCP_SWEEP_MS);
+  sweep.unref?.();
+
+  const daily = setInterval(() => store.sweepInactive(), DAY_MS);
   daily.unref?.();
 
   server.on('close', () => {
@@ -102,7 +116,7 @@ export function createServer({ dataFile, limits = {}, trustProxy } = {}) {
   return server;
 }
 
-export function startServer({ port, dataFile } = {}) {
+export function startServer({ port, dataFile, host } = {}) {
   const server = createServer({ dataFile });
   const configured = port === undefined || port === null || port === ''
     ? process.env.PORT
@@ -110,12 +124,14 @@ export function startServer({ port, dataFile } = {}) {
   const listenPort = configured === undefined || configured === ''
     ? 7777
     : Number(configured);
+  // Behind a tunnel, bind to 127.0.0.1 so the relay is only reachable through it.
+  const listenHost = host || process.env.PARLEY_HOST || '0.0.0.0';
 
   server.on('error', (error) => {
     console.error(`Parley relay failed: ${error.message}`);
     process.exitCode = 1;
   });
-  server.listen(listenPort, '0.0.0.0', () => {
+  server.listen(listenPort, listenHost, () => {
     const address = server.address();
     const actualPort = address && typeof address === 'object' ? address.port : listenPort;
     console.log(`Parley relay on http://localhost:${actualPort}`);
@@ -124,8 +140,6 @@ export function startServer({ port, dataFile } = {}) {
 }
 
 async function handle(req, res, store, context) {
-  setCors(res);
-
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
@@ -140,6 +154,10 @@ async function handle(req, res, store, context) {
   }
 
   const parts = url.pathname.split('/').filter(Boolean);
+  const isHook = parts[0] === 'api' && parts[1] === 'hook';
+  if (req.method === 'POST' && ((parts[0] === 'api' && !isHook) || url.pathname === '/mcp')) {
+    requireJsonContentType(req);
+  }
   if (parts[0] === 'api') {
     await handleApi(req, res, store, url, parts, context);
     return;
@@ -157,9 +175,14 @@ async function handle(req, res, store, context) {
   throw new ApiError(404, 'not_found');
 }
 
+function waitSeconds(url) {
+  const requested = Number(url.searchParams.get('wait') ?? '0');
+  return Number.isFinite(requested) && requested > 0 ? Math.min(requested, 25) : 0;
+}
+
 async function handleApi(req, res, store, url, parts, context) {
   const [, resource, rawCode, sub, rawId, ...rest] = parts;
-  if (resource === 'hook' && !rawCode) return handleHook(req, res, store, url);
+  if (resource === 'hook' && !rawCode) return handleHook(req, res, store, url, context);
   if (resource !== 'rooms' || rest.length) throw new ApiError(404, 'not_found');
 
   const bucket = rateBucket(req.method, rawCode, sub);
@@ -167,12 +190,14 @@ async function handleApi(req, res, store, url, parts, context) {
 
   if (!rawCode) {
     if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    enforceRate(req, res, context, 'createDay');
     return sendJson(res, 201, store.createRoom(await readJson(req)));
   }
 
   const code = rawCode;
   if (req.method === 'POST' && sub === 'join' && !rawId) {
-    return sendJson(res, 200, store.join(code, await readJson(req)));
+    const joined = store.join(code, await readJson(req));
+    return sendJson(res, joined.pending ? 202 : 200, joined);
   }
 
   const token = bearerToken(req);
@@ -182,20 +207,38 @@ async function handleApi(req, res, store, url, parts, context) {
     return sendJson(res, 200, store.getRoom(code, token));
   }
 
+  // Pending members poll this until an admin admits (or denies, which makes it 401) them.
+  if (sub === 'me' && !rawId) {
+    if (req.method !== 'GET') throw new ApiError(404, 'not_found');
+    let result = store.me(code, token);
+    const wait = waitSeconds(url);
+    if (result.member.state === 'pending' && wait) {
+      const controller = new AbortController();
+      req.on('close', () => controller.abort());
+      const deadline = Date.now() + wait * 1000;
+      while (result.member.state === 'pending' && Date.now() < deadline && !controller.signal.aborted) {
+        await store.waitForEvents(
+          code,
+          store.room(code).seq,
+          deadline - Date.now(),
+          controller.signal,
+          result.member.id,
+        );
+        result = store.me(code, token);
+      }
+    }
+    return sendJson(res, 200, result);
+  }
+
   if (sub === 'events' && !rawId) {
     if (req.method !== 'GET') throw new ApiError(404, 'not_found');
-    const { room } = store.auth(code, token);
+    const { room, member } = store.auth(code, token);
     const since = Number.parseInt(url.searchParams.get('since') ?? '0', 10);
-    const requestedWait = Number(url.searchParams.get('wait') ?? '0');
-    const wait = Number.isFinite(requestedWait) && requestedWait > 0
-      ? Math.min(requestedWait, 25)
-      : 0;
-
     const controller = new AbortController();
     req.on('close', () => controller.abort());
     const sinceSeq = Number.isFinite(since) ? since : 0;
-    await store.waitForEvents(code, sinceSeq, wait * 1000, controller.signal);
-    const events = room.events.filter((event) => event.seq > sinceSeq);
+    await store.waitForEvents(code, sinceSeq, waitSeconds(url) * 1000, controller.signal, member.id);
+    const events = store.visibleEvents(member, room.events.filter((event) => event.seq > sinceSeq));
     return sendJson(res, 200, { events, lastSeq: room.seq });
   }
 
@@ -217,6 +260,21 @@ async function handleApi(req, res, store, url, parts, context) {
     return sendJson(res, 200, { room });
   }
 
+  if (sub === 'lock' && !rawId) {
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    return sendJson(res, 200, store.setLocked(code, token, await readJson(req)));
+  }
+
+  if (sub === 'invites' && !rawId) {
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    return sendJson(res, 201, store.createInvite(code, token, await readJson(req)));
+  }
+
+  if (sub === 'members' && rawId) {
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    return sendJson(res, 200, store.decide(code, token, rawId, await readJson(req)));
+  }
+
   if (sub === 'tasks' && !rawId) {
     if (req.method !== 'POST') throw new ApiError(404, 'not_found');
     const task = store.createTask(code, token, await readJson(req));
@@ -233,30 +291,83 @@ async function handleApi(req, res, store, url, parts, context) {
 }
 
 function rateBucket(method, rawCode, sub) {
+  if (method === 'GET') return 'read';
   if (method !== 'POST') return null;
   if (!rawCode) return 'create';
   return sub === 'join' ? 'join' : 'write';
 }
 
-function clientIp(req, trustProxy) {
-  let ip = req.socket.remoteAddress ?? '';
-  if (trustProxy) {
-    const header = req.headers['x-forwarded-for'];
-    const first = Array.isArray(header) ? header[0] : header;
-    if (typeof first === 'string' && first.trim()) {
-      ip = first.split(',')[0].trim();
-    }
-  }
-  return ip;
+function unmapIp(address) {
+  const ip = String(address ?? '').trim().toLowerCase().split('%')[0];
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
+  return mapped ? mapped[1] : ip;
 }
 
 function isLoopback(ip) {
-  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+  return ip === '127.0.0.1' || ip === '::1';
 }
 
-function enforceRate(req, res, { limits, trustProxy, rate }, bucket) {
-  const ip = clientIp(req, trustProxy);
-  if (isLoopback(ip)) return;
+// IPv6 clients are limited per /64: one subscriber holds billions of addresses.
+function groupIp(ip) {
+  if (!net.isIPv6(ip)) return ip;
+  const [head, tail] = ip.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail === undefined ? [] : tail ? tail.split(':') : [];
+  const groups =
+    tail === undefined
+      ? left
+      : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right];
+  return `${groups.slice(0, 4).map((group) => Number.parseInt(group || '0', 16).toString(16)).join(':')}::/64`;
+}
+
+// CF-Connecting-IP / X-Forwarded-For are client-controlled unless the proxy that set them is the
+// direct peer, so they count only with PARLEY_TRUST_PROXY=1 AND a loopback peer (cloudflared).
+export function clientIp(req, trustProxy) {
+  const peer = unmapIp(req.socket.remoteAddress);
+  let ip = peer;
+  if (trustProxy && isLoopback(peer)) {
+    const cf = req.headers['cf-connecting-ip'];
+    const forwarded = req.headers['x-forwarded-for'];
+    const chain = (Array.isArray(forwarded) ? forwarded.join(',') : forwarded ?? '')
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    // The last entry is the one the trusted proxy appended; earlier ones are client-controlled.
+    const candidate = unmapIp(typeof cf === 'string' && cf.trim() ? cf : chain[chain.length - 1]);
+    if (net.isIP(candidate)) ip = candidate;
+  }
+  return groupIp(ip);
+}
+
+function publicOrigin(req, trustProxy) {
+  const forwarded = trustProxy ? req.headers['x-forwarded-proto'] : undefined;
+  const proto = typeof forwarded === 'string' && /^https?$/.test(forwarded.split(',').pop().trim())
+    ? forwarded.split(',').pop().trim()
+    : 'http';
+  return `${proto}://${req.headers.host}`;
+}
+
+function isInternal(req, secret) {
+  const supplied = req.headers[INTERNAL_HEADER];
+  if (typeof supplied !== 'string') return false;
+  const left = Buffer.from(supplied);
+  const right = Buffer.from(secret);
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+// The in-process MCP bridge reports the real client behind each tool call (secret-authenticated),
+// so bridged create/join/write traffic is limited like any other request from that address.
+function requestIp(req, { trustProxy, internalSecret }) {
+  if (isInternal(req, internalSecret)) {
+    const reported = req.headers[CLIENT_IP_HEADER];
+    return typeof reported === 'string' && reported ? reported : 'internal';
+  }
+  return clientIp(req, trustProxy);
+}
+
+function enforceRate(req, res, context, bucket) {
+  const { limits, rate } = context;
+  const ip = requestIp(req, context);
 
   const spec = RATE_WINDOWS[bucket];
   const nowMs = Date.now();
@@ -275,9 +386,25 @@ function enforceRate(req, res, { limits, trustProxy, rate }, bucket) {
   throw new ApiError(429, 'rate_limited', { retryAfter });
 }
 
-// Hooks must never break the agent: every failure is an empty 200 (logged without the key).
+// Hooks must never break the agent: every failure is an empty 200 (logged without the key, and
+// at most once a minute so a flood of bad hooks cannot fill the log).
 // Both Claude Code and Codex inject `hookSpecificOutput.additionalContext` into the model context.
-function handleHook(req, res, store, url) {
+function logHookRejection(context, error) {
+  const log = context.hookLog;
+  const nowMs = Date.now();
+  if (nowMs - log.at < HOOK_LOG_INTERVAL_MS) {
+    log.suppressed += 1;
+    return;
+  }
+  const more = log.suppressed ? ` (+${log.suppressed} more since the last report)` : '';
+  console.error(
+    `parley: hook rejected (${error instanceof ApiError ? error.code : error?.message})${more}`,
+  );
+  log.at = nowMs;
+  log.suppressed = 0;
+}
+
+function handleHook(req, res, store, url, context) {
   if (req.method !== 'GET' && req.method !== 'POST') throw new ApiError(404, 'not_found');
   req.resume();
   const query = url.searchParams;
@@ -286,7 +413,11 @@ function handleHook(req, res, store, url) {
 
   let text = '';
   try {
-    const { events, members, selfId, code } = store.hookPoll(query.get('room'), query.get('key'));
+    enforceRate(req, res, context, 'read');
+    const { events, members, selfId, code } = store.hookPoll(
+      query.get('room'),
+      bearerToken(req) ?? query.get('key'),
+    );
     if (events.length) {
       const lines = events.slice(0, HOOK_MAX_LINES).map((event) => {
         const line = formatEvent(event, members, selfId);
@@ -294,10 +425,15 @@ function handleHook(req, res, store, url) {
       });
       const more = events.length - lines.length;
       if (more > 0) lines.push(`… and ${more} more`);
-      text = [`Parley room ${code}: ${events.length} new from the room:`, ...lines, 'Call parley_read for the full log.'].join('\n');
+      text = [
+        `Parley room ${code}: ${events.length} new from the room:`,
+        wrapUntrusted(lines.join('\n')),
+        'Call parley_read for the full log.',
+      ].join('\n');
     }
   } catch (error) {
-    console.error(`parley: hook rejected (${error instanceof ApiError ? error.code : error?.message})`);
+    if (error instanceof ApiError && error.status === 429) res.removeHeader('Retry-After');
+    else logHookRejection(context, error);
   }
 
   if (!text) {
@@ -308,20 +444,49 @@ function handleHook(req, res, store, url) {
   sendJson(res, 200, { hookSpecificOutput: { hookEventName: eventName, additionalContext: text } });
 }
 
+// Sessions are never evicted to make room: a flood of anonymous initializes must not
+// disconnect agents that are already working, so new sessions are refused at the caps instead.
+function refuseMcpSession(res, { sessions, opening, limits }, ip) {
+  let mine = opening.filter((candidate) => candidate === ip).length;
+  for (const entry of sessions.values()) if (entry.ip === ip) mine += 1;
+  if (sessions.size + opening.length >= limits.maxMcpSessions) {
+    sendMcpError(res, 503, 'Parley has too many MCP sessions open right now. Try again later.');
+    return true;
+  }
+  if (mine >= limits.maxMcpSessionsPerIp) {
+    sendMcpError(res, 429, 'Too many MCP sessions from this address.');
+    return true;
+  }
+  return false;
+}
+
 async function handleMcp(req, res, context, url) {
   const { sessions } = context;
   const rawSessionId = req.headers['mcp-session-id'];
   const sessionId = Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId;
 
   if (req.method === 'POST') {
-    const body = await readJson(req);
+    enforceRate(req, res, context, 'write');
+    const body = await readJson(req, { allowArray: true });
+    // JSON-RPC batches would let one request fan out into many tool calls past the rate limiter.
+    if (Array.isArray(body)) {
+      sendMcpError(res, 400, 'Bad Request: JSON-RPC batch requests are not supported');
+      return;
+    }
 
     if (!sessionId) {
       if (!isInitialize(body)) {
         sendMcpError(res, 400, 'Bad Request: Mcp-Session-Id header is required');
         return;
       }
-      await openMcpSession(req, res, context, url, body);
+      const ip = requestIp(req, context);
+      if (refuseMcpSession(res, context, ip)) return;
+      context.opening.push(ip);
+      try {
+        await openMcpSession(req, res, context, url, body, ip);
+      } finally {
+        context.opening.splice(context.opening.indexOf(ip), 1);
+      }
       return;
     }
 
@@ -354,20 +519,15 @@ async function handleMcp(req, res, context, url) {
 }
 
 function isInitialize(body) {
-  const messages = Array.isArray(body) ? body : [body];
-  return messages.some((message) => message?.method === 'initialize');
+  return body?.method === 'initialize';
 }
 
-async function openMcpSession(req, res, { server, sessions, limits }, url, body) {
+async function openMcpSession(req, res, { server, sessions, internalSecret, trustProxy }, url, body, ip) {
   let entry;
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: () => crypto.randomUUID(),
     onsessioninitialized: (sessionId) => {
-      if (!entry) return;
-      while (sessions.size >= limits.maxMcpSessions && evictOldestSession(sessions)) {
-        // Keep room for the new session.
-      }
-      sessions.set(sessionId, entry);
+      if (entry) sessions.set(sessionId, entry);
     },
     onsessionclosed: (sessionId) => {
       sessions.delete(sessionId);
@@ -379,15 +539,16 @@ async function openMcpSession(req, res, { server, sessions, limits }, url, body)
 
   const bridge = createBridge({
     url: 'http://127.0.0.1',
-    fetchImpl: loopbackFetch(server),
+    publicUrl: publicOrigin(req, trustProxy),
+    fetchImpl: loopbackFetch(server, internalSecret, () => ip),
     sessionFile: null,
     room: url.searchParams.get('room') ?? '',
     name: url.searchParams.get('name') ?? '',
     client: url.searchParams.get('client') ?? 'agent',
-    key: url.searchParams.get('key') ?? '',
+    key: bearerToken(req) ?? url.searchParams.get('key') ?? '',
   });
   const mcpServer = createMcpServer(bridge);
-  entry = { transport, server: mcpServer, lastUsed: Date.now() };
+  entry = { transport, server: mcpServer, lastUsed: Date.now(), ip };
 
   try {
     await mcpServer.connect(transport);
@@ -399,24 +560,10 @@ async function openMcpSession(req, res, { server, sessions, limits }, url, body)
   }
 }
 
-function evictOldestSession(sessions) {
-  let oldestId = null;
-  let oldest = null;
-  for (const [sessionId, entry] of sessions) {
-    if (!oldest || entry.lastUsed < oldest.lastUsed) {
-      oldest = entry;
-      oldestId = sessionId;
-    }
-  }
-  if (!oldestId) return false;
-  sessions.delete(oldestId);
-  Promise.resolve(oldest.server.close()).catch(() => {});
-  return true;
-}
-
 // Resolve the port at request time: createServer returns before listen().
-function loopbackFetch(server) {
-  return (input, init) => {
+// The secret header exempts nothing: it only lets the limiter attribute the call to the real client IP.
+function loopbackFetch(server, secret, clientIpOf) {
+  return (input, init = {}) => {
     const address = server.address();
     if (!address || typeof address !== 'object') {
       return Promise.reject(new Error('Parley relay is not listening.'));
@@ -425,7 +572,10 @@ function loopbackFetch(server) {
       /^http:\/\/127\.0\.0\.1/,
       `http://127.0.0.1:${address.port}`,
     );
-    return fetch(target, init);
+    return fetch(target, {
+      ...init,
+      headers: { ...init.headers, [INTERNAL_HEADER]: secret, [CLIENT_IP_HEADER]: clientIpOf() },
+    });
   };
 }
 
@@ -437,7 +587,7 @@ function sendMcpError(res, status, message) {
   });
 }
 
-async function readJson(req) {
+async function readJson(req, { allowArray = false } = {}) {
   const chunks = [];
   let size = 0;
   let tooLarge = false;
@@ -462,10 +612,16 @@ async function readJson(req) {
   } catch {
     throw new ApiError(400, 'invalid_json');
   }
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+  if (!data || typeof data !== 'object' || (Array.isArray(data) && !allowArray)) {
     throw new ApiError(400, 'invalid_json');
   }
   return data;
+}
+
+// A cross-site form or fetch cannot send application/json without a CORS preflight, which we never grant.
+function requireJsonContentType(req) {
+  const type = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+  if (type !== 'application/json') throw new ApiError(415, 'unsupported_media_type');
 }
 
 function bearerToken(req) {
@@ -500,23 +656,21 @@ function serveStatic(req, res, pathname) {
     throw new ApiError(404, 'not_found');
   }
 
-  res.writeHead(200, {
-    'Content-Type': CONTENT_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream',
+  const type = path.extname(file).toLowerCase();
+  const headers = {
+    'Content-Type': CONTENT_TYPES[type] || 'application/octet-stream',
     'Content-Length': content.length,
     'Cache-Control': 'no-cache',
-  });
+  };
+  if (type === '.html') headers['Content-Security-Policy'] = CSP;
+  res.writeHead(200, headers);
   res.end(req.method === 'HEAD' ? undefined : content);
 }
 
-function setCors(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'Authorization, Content-Type, Mcp-Session-Id',
-  );
-  res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, Retry-After');
-  res.setHeader('Access-Control-Max-Age', '86400');
+function setSecurityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
 }
 
 function sendJson(res, status, data) {
@@ -525,6 +679,7 @@ function sendJson(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
   });
   res.end(body);
 }

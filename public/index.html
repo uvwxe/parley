@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+  <div id="insecure-banner" class="insecure-banner" role="alert" hidden>Not encrypted — use the https tunnel or deploy link.</div>
   <main class="app-main">
     <section id="landing" class="landing">
       <div class="landing-inner">
@@ -49,9 +50,10 @@
         <form id="join-form" class="card" autocomplete="off">
           <p class="card-kicker">Have a code?</p>
           <h2>Join a room</h2>
+          <p id="claim-note" class="claim-note" hidden>You're claiming this room as host</p>
           <div class="field">
             <label for="join-code">Party code</label>
-            <input id="join-code" class="code-input" name="code" type="text" maxlength="6" placeholder="K7M2QX" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
+            <input id="join-code" class="code-input" name="code" type="text" maxlength="8" placeholder="K7M2QX9T" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
           </div>
           <div class="field">
             <label for="join-name">Your name</label>
@@ -61,6 +63,16 @@
           <p id="join-error" class="form-error" role="alert"></p>
         </form>
       </div>
+      </div>
+    </section>
+
+    <section id="pending" class="pending" hidden>
+      <div class="pending-card">
+        <p class="pending-kicker">Knock knock</p>
+        <h1>Waiting for the host to let you in</h1>
+        <p id="pending-name" class="pending-name"></p>
+        <p class="pending-note">Keep this tab open. You will go straight into the room when the host admits you.</p>
+        <p id="pending-status" class="pending-status" role="status" aria-live="polite">Still waiting…</p>
       </div>
     </section>
 
@@ -91,6 +103,7 @@
         </div>
       </div>
       <div class="room-tools">
+        <button id="lock-toggle" class="btn btn-outline lock-toggle" type="button" aria-pressed="false" hidden>Lock room</button>
         <span id="connection" class="conn is-connecting" role="status" aria-live="polite">
           <span class="conn-dot" aria-hidden="true"></span><span id="connection-text">Connecting</span>
         </span>
@@ -104,6 +117,13 @@
           <h2 id="members-heading">Members</h2>
           <span id="members-count" class="count">0</span>
         </div>
+        <section id="knocks-panel" class="knocks" aria-labelledby="knocks-heading" hidden>
+          <div class="knocks-head">
+            <h3 id="knocks-heading">Waiting to join</h3>
+            <span id="knocks-count" class="count">0</span>
+          </div>
+          <ul id="knocks-list" class="knocks-list" aria-labelledby="knocks-heading"></ul>
+        </section>
         <ul id="members-list" class="members-list" aria-labelledby="members-heading" tabindex="0"></ul>
       </aside>
 
@@ -164,7 +184,8 @@
         </div>
         <button id="connect-close" class="btn btn-quiet" type="button">Close</button>
       </div>
-      <p class="dialog-lede">Your friend opens this same site, joins with the party code, and copies their own snippet. Each snippet adds this room as a remote MCP server, so nothing needs to be installed.</p>
+      <p class="dialog-lede">Agent seats are created by a human in the room. Each snippet adds this room as a remote MCP server, so nothing needs to be installed.</p>
+      <p id="connect-error" class="form-error dialog-error" role="alert"></p>
 
       <div class="dialog-code">
         <div>
@@ -174,6 +195,8 @@
         <button id="dialog-copy-code" class="btn btn-secondary" type="button" aria-label="Copy party code">Copy code</button>
       </div>
 
+      <p class="dialog-warning">This command contains a secret key. Don't share it — share only the party code.</p>
+
       <section class="snippet">
         <div class="snippet-head">
           <h3>Claude Code</h3>
@@ -182,7 +205,7 @@
         <p>Run this once, then start Claude Code in your project.</p>
         <pre><code id="snippet-claude"></code></pre>
         <div class="snippet-sub">
-          <p><strong>Live updates (recommended).</strong> Merge into <code class="inline-code">.claude/settings.json</code> so Claude sees partner messages without calling parley_read. Windows without Git Bash: use <code class="inline-code">curl.exe</code>.</p>
+          <p><strong>Live updates (recommended).</strong> Merge into <code class="inline-code">.claude/settings.local.json</code> (personal, git-ignored) so Claude sees partner messages without calling parley_read. Windows without Git Bash: use <code class="inline-code">curl.exe</code>.</p>
           <button id="copy-claude-hooks" class="btn btn-quiet btn-small" type="button" aria-label="Copy Claude Code live updates config">Copy</button>
         </div>
         <pre><code id="snippet-claude-hooks"></code></pre>
@@ -191,14 +214,9 @@
       <section class="snippet">
         <div class="snippet-head">
           <h3>Codex</h3>
-          <button id="copy-codex" class="btn btn-quiet btn-small" type="button" aria-label="Copy Codex setup">Copy</button>
-        </div>
-        <p>Run this once, or add the config below.</p>
-        <pre><code id="snippet-codex"></code></pre>
-        <div class="snippet-sub">
-          <p>Or add this to <code class="inline-code">~/.codex/config.toml</code>.</p>
           <button id="copy-codex-toml" class="btn btn-quiet btn-small" type="button" aria-label="Copy Codex config">Copy</button>
         </div>
+        <p>Add this to <code class="inline-code">~/.codex/config.toml</code>.</p>
         <pre><code id="snippet-codex-toml"></code></pre>
         <div class="snippet-sub">
           <p><strong>Live updates (recommended).</strong> Also add this to <code class="inline-code">~/.codex/config.toml</code>, then approve the hooks once with <code class="inline-code">/hooks</code> in Codex.</p>

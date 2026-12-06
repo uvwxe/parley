@@ -30,9 +30,17 @@ async function api(base, pathname, { token, body } = {}) {
 }
 
 async function makeRoom(base) {
-  const { code } = await api(base, '/api/rooms', { body: { name: 'hooks' } });
-  const join = async (name) => (await api(base, `/api/rooms/${code}/join`, { body: { name } })).token;
-  return { code, join };
+  const { code, ownerKey } = await api(base, '/api/rooms', { body: { name: 'hooks' } });
+  const host = await api(base, `/api/rooms/${code}/join`, {
+    body: { name: 'host', kind: 'human', token: ownerKey },
+  });
+  const invite = async (name) =>
+    (await api(base, `/api/rooms/${code}/invites`, { token: host.token, body: { name } })).key;
+  const join = async (name) => {
+    const key = await invite(name);
+    return (await api(base, `/api/rooms/${code}/join`, { body: { name, token: key } })).token;
+  };
+  return { code, join, invite };
 }
 
 const hook = (base, code, key, event = 'UserPromptSubmit', method = 'GET') =>
@@ -74,7 +82,7 @@ test('hook caps lines and answers empty 200 for bad auth', async (t) => {
     await api(base, `/api/rooms/${code}/messages`, { token: tokenB, body: { text: `m${i}` } });
   }
   const { additionalContext } = JSON.parse(await (await hook(base, code, tokenA)).text()).hookSpecificOutput;
-  assert.match(additionalContext, /… and 6 more/);
+  assert.match(additionalContext, /(…|\.\.\.) and 6 more/);
   assert.match(additionalContext, /m19\b/);
   assert.doesNotMatch(additionalContext, /m20\b/);
 
@@ -87,15 +95,18 @@ test('hook caps lines and answers empty 200 for bad auth', async (t) => {
 
 test('bridge tool results carry an unread notice that read clears', async (t) => {
   const base = await startRelay(t);
-  const { code, join } = await makeRoom(base);
+  const { code, join, invite } = await makeRoom(base);
   const bridge = createBridge({
     url: base,
     fetchImpl: fetch,
     sessionFile: null,
     room: code,
     name: 'alice',
-    key: 'a'.repeat(32),
+    key: await invite('alice'),
   });
+  // The first call auto-joins; the host's earlier join is unread until read once.
+  await bridge.status({ status: 'working' });
+  await bridge.read();
   assert.doesNotMatch(await bridge.status({ status: 'working' }), /📬/);
   const tokenB = await join('bob');
   await api(base, `/api/rooms/${code}/status`, { token: tokenB, body: { status: 'x' } });
@@ -104,7 +115,7 @@ test('bridge tool results carry an unread notice that read clears', async (t) =>
 
   await api(base, `/api/rooms/${code}/messages`, { token: tokenB, body: { text: 'ping from bob' } });
   const notice = await bridge.status({ status: 'still working' });
-  assert.match(notice, /📬 1 new in the room \(latest: .*ping from bob.*\)\. Call parley_read\./);
+  assert.match(notice, /📬 1 new in the room\. Call parley_read\./);
   // Detection must not advance the read cursor.
   assert.match(await bridge.send({ text: 'again' }), /📬 1 new/);
 
