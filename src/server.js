@@ -63,6 +63,19 @@ const CONTENT_TYPES = {
   '.woff2': 'font/woff2',
 };
 
+// PARLEY_TRUST_PROXY: '1' trusts proxy headers from a loopback/private peer; 'cloudflare' also
+// honours CF-Connecting-IP / True-Client-IP. Render sits behind Cloudflare and sets RENDER, so a
+// truthy setting there is upgraded to 'cloudflare' automatically (covers older '1' deploys).
+function resolveTrustProxy(option) {
+  let trust = option;
+  if (trust === undefined || trust === null) {
+    if (process.env.PARLEY_TRUST_PROXY === '1') trust = true;
+    else if (process.env.PARLEY_TRUST_PROXY === 'cloudflare') trust = 'cloudflare';
+    else trust = false;
+  }
+  return trust && process.env.RENDER === 'true' ? 'cloudflare' : trust;
+}
+
 export function createServer({ dataFile, limits = {}, trustProxy } = {}) {
   const config = { ...DEFAULT_LIMITS, ...limits };
   const store = createStore({ dataFile, limits: config });
@@ -74,7 +87,7 @@ export function createServer({ dataFile, limits = {}, trustProxy } = {}) {
     opening: [],
     hookLog: { at: 0, suppressed: 0 },
     limits: config,
-    trustProxy: trustProxy ?? process.env.PARLEY_TRUST_PROXY === '1',
+    trustProxy: resolveTrustProxy(trustProxy),
     rate,
     internalSecret: crypto.randomBytes(24).toString('hex'),
   };
@@ -330,6 +343,10 @@ function isPrivateIp(address) {
   return false;
 }
 
+function isLoopback(ip) {
+  return ip === '127.0.0.1' || ip === '::1';
+}
+
 // IPv6 clients are limited per /64: one subscriber holds billions of addresses.
 function groupIp(ip) {
   if (!net.isIPv6(ip)) return ip;
@@ -344,29 +361,36 @@ function groupIp(ip) {
 }
 
 // CF-Connecting-IP / True-Client-IP / X-Forwarded-For are client-controlled unless set by a
-// trusted proxy, so they count only with PARLEY_TRUST_PROXY=1 AND a loopback or private peer
-// (cloudflared, Render). Client-supplied XFF entries are ignored: the walk stops at the first
-// public address.
+// trusted proxy, so they count only when trustProxy is set AND the peer is loopback or private
+// (cloudflared, Render). Only the rightmost X-Forwarded-For entry is read: the proxy appended it,
+// and anything further left is client-controlled. CF headers are honoured only when trustProxy is
+// 'cloudflare' or the peer is the loopback cloudflared tunnel.
 export function clientIp(req, trustProxy) {
   const peer = unmapIp(req.socket.remoteAddress);
   if (!trustProxy || !isPrivateIp(peer)) return groupIp(peer);
 
-  const candidates = [];
-  const cf = req.headers['cf-connecting-ip'];
-  if (typeof cf === 'string' && cf.trim()) candidates.push(cf.trim());
-  const trueClient = req.headers['true-client-ip'];
-  if (typeof trueClient === 'string' && trueClient.trim()) candidates.push(trueClient.trim());
+  if (trustProxy === 'cloudflare' || isLoopback(peer)) {
+    const cf = req.headers['cf-connecting-ip'];
+    if (typeof cf === 'string') {
+      const ip = unmapIp(cf.trim());
+      if (net.isIP(ip)) return groupIp(ip);
+    }
+    const trueClient = req.headers['true-client-ip'];
+    if (typeof trueClient === 'string') {
+      const ip = unmapIp(trueClient.trim());
+      if (net.isIP(ip)) return groupIp(ip);
+    }
+  }
+
   const forwarded = req.headers['x-forwarded-for'];
   const chain = (Array.isArray(forwarded) ? forwarded.join(',') : forwarded ?? '')
     .split(',')
     .map((entry) => entry.trim())
     .filter(Boolean);
-  // Rightmost entry is the one the last proxy appended; earlier ones are client-controlled.
-  for (const entry of chain.reverse()) candidates.push(entry);
-
-  for (const candidate of candidates) {
-    const ip = unmapIp(candidate);
-    if (net.isIP(ip) && !isPrivateIp(ip)) return groupIp(ip);
+  const rightmost = chain[chain.length - 1];
+  if (rightmost) {
+    const ip = unmapIp(rightmost);
+    if (net.isIP(ip)) return groupIp(ip);
   }
   return groupIp(peer);
 }

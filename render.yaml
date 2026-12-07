@@ -8,4 +8,4 @@ services:
     healthCheckPath: /health
     envVars:
       - key: PARLEY_TRUST_PROXY
-        value: "1"
+        value: "cloudflare"

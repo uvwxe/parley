@@ -207,13 +207,18 @@ function normalizeRoom(raw) {
   const eventTs = newestEventTs(events);
   const rawActivity = Date.parse(raw.lastActivity);
   const createdAt = typeof raw.createdAt === 'string' ? raw.createdAt : now();
+  // A legacy room carries ownerKeyExpiresAt; once past, the old agent-printed claim
+  // link must not revive (the ownerKey no longer expires, but old links still do).
+  const ownerKeyExpired =
+    typeof raw.ownerKeyExpiresAt === 'string' && Date.parse(raw.ownerKeyExpiresAt) <= Date.now();
   const room = {
     code: raw.code.toUpperCase(),
     name: typeof raw.name === 'string' && raw.name ? raw.name : 'Untitled room',
     createdAt,
     repo,
     locked: raw.locked === true,
-    ownerKeyHash: typeof raw.ownerKeyHash === 'string' ? raw.ownerKeyHash : null,
+    ownerKeyHash:
+      typeof raw.ownerKeyHash === 'string' && !ownerKeyExpired ? raw.ownerKeyHash : null,
     lastActivity: Number.isFinite(rawActivity)
       ? raw.lastActivity
       : eventTs
@@ -255,6 +260,7 @@ export class Store {
       maxTasks: 200,
       maxNotes: 50,
       maxRoomEventBytes: 1024 * 1024,
+      maxRoomTaskBytes: 1024 * 1024,
       maxPersistBytes: 50 * 1024 * 1024,
       ...limits,
     };
@@ -289,6 +295,8 @@ export class Store {
     }
 
     this.applyRooms(parsed.rooms);
+    // Seed the gate from the loaded file so it is correct before the first write.
+    this.persistedBytes = byteLength(raw);
 
     // Keep a known-good copy so a later corruption can be recovered from.
     try {
@@ -315,9 +323,14 @@ export class Store {
       if (parsed.ok) {
         this.applyRooms(parsed.rooms);
         recovered = true;
+        // Persist the restored data immediately: a crash before the next save
+        // must not leave the relay with no data file at all.
+        this.write();
       }
-    } catch {
-      // No usable backup: start empty rather than overwrite the corrupt file.
+    } catch (error) {
+      // A missing backup is fine (start empty); an unreadable one must not be
+      // silently swallowed into an empty store.
+      if (error.code !== 'ENOENT') throw error;
     }
     console.error(
       `parley: data file ${this.dataFile} is corrupt (${reason}); ${recovered ? 'restored from backup' : 'starting with an empty store'}`,
@@ -363,6 +376,7 @@ export class Store {
       this.lastBackupMs = nowMs;
     } catch (error) {
       if (error.code !== 'ENOENT') {
+        this.lastBackupMs = nowMs;
         console.error(`parley: cannot refresh backup: ${error.message}`);
       }
     }
@@ -374,35 +388,40 @@ export class Store {
       fs.mkdirSync(path.dirname(this.dataFile), { recursive: true });
       const rooms = [...this.rooms.values()];
       const serialized = rooms.map((room) => JSON.stringify(room));
-      const totalOf = () => {
-        const body = serialized.reduce((sum, value) => sum + byteLength(value), 0);
-        const commas = serialized.length ? serialized.length - 1 : 0;
-        return WRAPPER_BYTES + commas + body;
-      };
-      let total = totalOf();
+      const sizes = serialized.map(byteLength);
+      let total =
+        WRAPPER_BYTES + (serialized.length ? serialized.length - 1 : 0) + sizes.reduce((a, b) => a + b, 0);
       let trimmed = false;
       if (total > this.limits.maxPersistBytes) {
         const target = this.limits.maxPersistBytes * 0.9;
-        // Halve the events of the largest room (by bytes) until the store fits; never refuse to save.
+        // Halve the largest room's data (events first, then tasks) until the store fits;
+        // never refuse to save.
         while (total > target) {
           let largest = -1;
           for (let i = 0; i < rooms.length; i += 1) {
-            if (!rooms[i].events.length) continue;
-            if (largest < 0 || serialized[i].length > serialized[largest].length) largest = i;
+            const room = rooms[i];
+            if (!room.events.length && !room.tasks.length) continue;
+            if (largest < 0 || sizes[i] > sizes[largest]) largest = i;
           }
           if (largest < 0) break;
           const room = rooms[largest];
-          room.events.splice(0, room.events.length - Math.floor(room.events.length / 2));
-          // The running byte count no longer matches: recompute lazily on the next emit.
-          this.eventBytes.delete(room);
+          if (room.events.length) {
+            room.events.splice(0, room.events.length - Math.floor(room.events.length / 2));
+            // The running byte count no longer matches: recompute lazily on the next emit.
+            this.eventBytes.delete(room);
+          } else {
+            this.trimTasks(room);
+          }
           serialized[largest] = JSON.stringify(room);
+          const next = byteLength(serialized[largest]);
+          total += next - sizes[largest];
+          sizes[largest] = next;
           trimmed = true;
-          total = totalOf();
         }
       }
       if (trimmed && !this.trimActive) {
         console.error(
-          `parley: trimming room events to fit the ${this.limits.maxPersistBytes}-byte persistence budget`,
+          `parley: trimming room data to fit the ${this.limits.maxPersistBytes}-byte persistence budget`,
         );
       }
       this.trimActive = trimmed;
@@ -420,6 +439,23 @@ export class Store {
     } finally {
       this.lastWriteMs = Date.now() - started;
     }
+  }
+
+  // Drop the oldest half (at least one) of a room's tasks, preferring finished ones.
+  trimTasks(room) {
+    const drop = Math.max(1, Math.floor(room.tasks.length / 2));
+    const done = room.tasks.filter((task) => task.status === 'done');
+    const live = room.tasks.filter((task) => task.status !== 'done');
+    const remove = new Set();
+    for (const task of done) {
+      if (remove.size >= drop) break;
+      remove.add(task);
+    }
+    for (const task of live) {
+      if (remove.size >= drop) break;
+      remove.add(task);
+    }
+    if (remove.size) room.tasks = room.tasks.filter((task) => !remove.has(task));
   }
 
   flush() {
@@ -500,7 +536,6 @@ export class Store {
   join(code, { name, kind = 'agent', client = '', token } = {}) {
     const room = this.room(code);
     const memberName = typeof name === 'string' ? name.trim() : '';
-    validateName(memberName);
     if (kind !== 'agent' && kind !== 'human') throw new ApiError(400, 'invalid_kind');
     const memberClient = cleanClient(client);
 
@@ -519,6 +554,10 @@ export class Store {
       this.save();
       return this.joinResponse(room, existing, suppliedToken);
     }
+
+    // Only new names are validated: a returning member may carry a name saved by an
+    // older release that predates the control/format-character check.
+    validateName(memberName);
 
     // Owner claim: the one-time ownerKey from room creation turns a human into the host.
     const claiming = Boolean(
@@ -863,6 +902,11 @@ export class Store {
       createdAt: timestamp,
       updatedAt: timestamp,
     };
+    // A control-char-heavy title/description costs up to 6 JSON bytes per char, so the
+    // board is capped by its serialized size, not by task count alone.
+    if (byteLength(JSON.stringify([...room.tasks, task])) > this.limits.maxRoomTaskBytes) {
+      throw new ApiError(409, 'board_too_large');
+    }
     room.tasks.push(task);
     this.emit(room, 'task', member.id, { task: eventTask(task), action: 'created' });
     return task;
@@ -884,6 +928,19 @@ export class Store {
     }
     if (action === 'note' && !noteText) throw new ApiError(400, 'note_required');
     if (noteText && this.isOverBudget()) throw new ApiError(503, 'capacity');
+
+    let noteEntry = null;
+    if (noteText) {
+      noteEntry = { by: member.id, at: now(), text: redact(noteText) };
+      // The room's board is byte-capped: a note stuffed with control chars (6 JSON
+      // bytes each) must not be able to bloat it past the cap.
+      const projected = room.tasks.map((candidate) =>
+        candidate === task ? { ...candidate, notes: [...candidate.notes, noteEntry] } : candidate,
+      );
+      if (byteLength(JSON.stringify(projected)) > this.limits.maxRoomTaskBytes) {
+        throw new ApiError(409, 'board_too_large');
+      }
+    }
 
     let eventAction = 'updated';
     if (action === 'claim') {
@@ -916,12 +973,14 @@ export class Store {
       task.owner = null;
     }
 
-    if (noteText) {
-      task.notes.push({ by: member.id, at: now(), text: redact(noteText) });
+    if (noteEntry) {
+      task.notes.push(noteEntry);
       if (task.notes.length > this.limits.maxNotes) {
         task.notes.splice(0, task.notes.length - this.limits.maxNotes);
       }
-      // Cap the total note text so one task cannot grow the store without bound.
+      // Cap the total note text so one task cannot grow without bound. Code units,
+      // not JSON bytes, are counted here: maxRoomTaskBytes (checked above) is the
+      // authoritative byte bound, since control chars expand to \uXXXX in JSON.
       let noteChars = task.notes.reduce((sum, entry) => sum + entry.text.length, 0);
       while (task.notes.length > 1 && noteChars > MAX_NOTE_CHARS) {
         noteChars -= task.notes.shift().text.length;

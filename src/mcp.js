@@ -125,7 +125,7 @@ function latestNotePreview(task) {
   const notes = task?.notes;
   const text = Array.isArray(notes) && notes.length ? notes[notes.length - 1]?.text : '';
   if (typeof text !== 'string' || !text.trim()) return '';
-  const singleLine = text.replace(/\s+/g, ' ').trim();
+  const singleLine = oneLine(text).replace(/\s+/g, ' ').trim();
   return singleLine.length > NOTE_PREVIEW ? `${singleLine.slice(0, NOTE_PREVIEW)}…` : singleLine;
 }
 
@@ -473,7 +473,7 @@ class Bridge {
       const needle = String(to).trim().toLowerCase();
       target = members.find((member) => member.name.toLowerCase() === needle) ?? null;
       if (!target) {
-        const names = members.map((member) => member.name).join(', ') || 'none';
+        const names = members.map((member) => oneLine(member.name)).join(', ') || 'none';
         throw new Error(
           `No member named "${String(to).trim()}" in room ${this.roomCode}. Members:\n${wrapUntrusted(names)}`,
         );
@@ -567,7 +567,8 @@ class Bridge {
         if (ownerId && !ownerName) {
           try {
             const snapshot = await this.snapshot();
-            ownerName = (snapshot.members ?? []).find((member) => member.id === ownerId)?.name ?? null;
+            const found = (snapshot.members ?? []).find((member) => member.id === ownerId);
+            ownerName = found ? oneLine(found.name) : null;
           } catch {
             // Keep the 409 mapping even if the member lookup fails.
           }

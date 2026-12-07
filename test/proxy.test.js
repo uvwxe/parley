@@ -9,35 +9,55 @@ function req(remoteAddress, headers) {
   return { socket: { remoteAddress }, headers };
 }
 
-test('clientIp trusts CF headers behind a private Render peer', () => {
+test('clientIp trusts CF headers on a Render peer (trustProxy cloudflare)', () => {
   const ip = clientIp(
     req('10.19.6.53', {
       'cf-connecting-ip': '1.1.1.1',
       'true-client-ip': '1.1.1.1',
       'x-forwarded-for': '6.6.6.6, 1.1.1.1, 172.70.1.1, 10.19.6.53',
     }),
-    true,
+    'cloudflare',
   );
   assert.equal(ip, '1.1.1.1');
 });
 
-test('clientIp ignores a spoofed leading X-Forwarded-For entry', () => {
+test('clientIp ignores CF headers from a non-Cloudflare private peer', () => {
   const ip = clientIp(
     req('10.19.6.53', {
       'cf-connecting-ip': '1.1.1.1',
-      'x-forwarded-for': '8.8.8.8, 1.1.1.1, 172.70.1.1, 10.19.6.53',
+      'x-forwarded-for': '6.6.6.6, 192.168.1.50',
     }),
     true,
   );
-  assert.equal(ip, '1.1.1.1');
+  assert.equal(ip, '192.168.1.50');
+});
 
-  const noCf = clientIp(
-    req('10.19.6.53', {
-      'x-forwarded-for': '6.6.6.6, 198.51.100.2, 10.0.0.5',
+test('clientIp reads only the rightmost X-Forwarded-For entry', () => {
+  const ip = clientIp(
+    req('127.0.0.1', {
+      'x-forwarded-for': '6.6.6.6, 192.168.1.50',
     }),
     true,
   );
-  assert.equal(noCf, '198.51.100.2');
+  assert.equal(ip, '192.168.1.50');
+});
+
+test('clientIp falls back to the peer when the rightmost XFF entry is not an IP', () => {
+  const ip = clientIp(
+    req('10.19.6.53', {
+      'x-forwarded-for': '6.6.6.6, 192.168.1.50:8080',
+    }),
+    true,
+  );
+  assert.equal(ip, '10.19.6.53');
+});
+
+test('clientIp honours CF header from a loopback cloudflared peer', () => {
+  const ip = clientIp(
+    req('127.0.0.1', { 'cf-connecting-ip': '203.0.113.7' }),
+    true,
+  );
+  assert.equal(ip, '203.0.113.7');
 });
 
 test('clientIp ignores proxy headers when the peer is public', () => {
@@ -60,24 +80,6 @@ test('clientIp ignores proxy headers when trustProxy is false', () => {
     false,
   );
   assert.equal(ip, '10.19.6.53');
-});
-
-test('clientIp trusts CF header behind a loopback cloudflared peer', () => {
-  const ip = clientIp(
-    req('127.0.0.1', { 'cf-connecting-ip': '203.0.113.7' }),
-    true,
-  );
-  assert.equal(ip, '203.0.113.7');
-});
-
-test('clientIp takes the rightmost public X-Forwarded-For entry without CF headers', () => {
-  const ip = clientIp(
-    req('10.19.6.53', {
-      'x-forwarded-for': '203.0.113.9, 198.51.100.2, 10.19.6.53',
-    }),
-    true,
-  );
-  assert.equal(ip, '198.51.100.2');
 });
 
 async function startRelay(options = {}) {

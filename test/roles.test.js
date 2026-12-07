@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createServer } from '../src/server.js';
+import { createStore } from '../src/store.js';
 
 async function startRelay(options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-roles-'));
@@ -300,4 +302,100 @@ test('a status line is stored as single-line text', async (t) => {
   const res = await post(relay.base, `/api/rooms/${code}/status`, { status: 'line one\r\nline two' }, host.token);
   assert.equal(res.status, 200);
   assert.equal(res.body.member.status, 'line one line two');
+});
+
+test('a persisted member with a format character in their name still reconnects via join', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-roles-'));
+  const dataFile = path.join(dir, 'rooms.json');
+  const token = 'a'.repeat(32);
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  const ts = new Date().toISOString();
+  const name = 'Ana \u200D'; // a zero-width joiner (format char) accepted by an older release
+  fs.writeFileSync(
+    dataFile,
+    JSON.stringify({
+      rooms: [
+        {
+          code: 'ABCDEFGH',
+          name: 'old',
+          createdAt: ts,
+          lastActivity: ts,
+          members: [
+            {
+              id: 'h1',
+              name,
+              kind: 'human',
+              client: 'web',
+              role: 'owner',
+              state: 'admitted',
+              tokenHash: hash,
+              joinedAt: ts,
+              lastSeen: ts,
+              status: '',
+            },
+          ],
+          invites: [],
+          tasks: [],
+          events: [],
+          seq: 0,
+        },
+      ],
+    }),
+  );
+
+  const store = createStore({ dataFile });
+  const joined = store.join('ABCDEFGH', { name, kind: 'human', client: 'web', token });
+  assert.equal(joined.member.id, 'h1');
+  assert.equal(joined.member.role, 'owner');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a legacy room with an expired ownerKeyExpiresAt cannot be claimed', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-roles-'));
+  const dataFile = path.join(dir, 'rooms.json');
+  const ownerKey = 'c'.repeat(64);
+  const seat = 's'.repeat(64);
+  const h = (t) => crypto.createHash('sha256').update(t).digest('hex');
+  const created = new Date(Date.now() - 10 * 86400e3).toISOString();
+  fs.writeFileSync(
+    dataFile,
+    JSON.stringify({
+      rooms: [
+        {
+          code: 'QRSTUVWX',
+          name: 'agents',
+          createdAt: created,
+          lastActivity: new Date().toISOString(),
+          ownerKeyHash: h(ownerKey),
+          ownerKeyExpiresAt: new Date(Date.parse(created) + 86400e3).toISOString(),
+          members: [
+            {
+              id: 'a1',
+              name: 'claude',
+              kind: 'agent',
+              client: 'claude-code',
+              role: 'member',
+              state: 'admitted',
+              tokenHash: h(seat),
+              joinedAt: created,
+              lastSeen: created,
+              status: '',
+            },
+          ],
+          invites: [],
+          tasks: [],
+          events: [{ seq: 1, ts: created, type: 'message', from: 'a1', text: 'notes', to: null }],
+          seq: 1,
+        },
+      ],
+    }),
+  );
+
+  const store = createStore({ dataFile });
+  assert.equal(store.rooms.get('QRSTUVWX').ownerKeyHash, null, 'expired claim link is dropped');
+  assert.throws(
+    () => store.join('QRSTUVWX', { name: 'whoever', kind: 'human', token: ownerKey }),
+    (error) => error.status === 400 && error.code === 'bad_token',
+  );
+  fs.rmSync(dir, { recursive: true, force: true });
 });

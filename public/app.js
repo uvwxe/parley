@@ -726,7 +726,10 @@ function renderMembers() {
       el("p", `member-status${status ? "" : " is-empty"}`, status || "No status yet"),
     );
 
-    const canRemove = isAdmin() && state.me && member.id !== state.me.id && member.role !== "owner";
+    const canRemove = state.me
+      && member.id !== state.me.id
+      && member.role !== "owner"
+      && (isOwner() || (isAdmin() && member.role !== "admin"));
     const canToggleRole = isOwner()
       && member.kind === "human"
       && (member.role === "member" || member.role === "admin");
@@ -1451,13 +1454,19 @@ async function restoreClaim(code, claim, name) {
       enterRoom(code, data);
     }
   } catch (error) {
-    if (error.status === 404 || error.status === 401 || (error.status === 400 && error.data && error.data.error === "bad_token")) {
+    const reason = error.data && error.data.error;
+    if (error.status === 401 || (error.status === 400 && reason === "bad_token")) {
       clearClaim(code);
     }
     if (codeFromPath() === code) {
-      const notice = error.status === 404
-        ? "That room could not be found."
-        : "Could not claim this room. Create it again and keep this tab open.";
+      let notice;
+      if (reason === "invalid_name" || reason === "name_too_long") {
+        notice = "That name isn't allowed. Fix it, then join again to claim the room.";
+      } else if (error.status === 404) {
+        notice = "That room could not be found.";
+      } else {
+        notice = "Could not claim this room. Create it again and keep this tab open.";
+      }
       showLanding({ prefillCode: code, notice });
     }
   } finally {
@@ -1581,7 +1590,11 @@ async function handleJoin(event) {
   const body = { name, kind: "human", client: "web" };
   const savedToken = readStore(tokenKey(code));
   const savedName = readStore(nameKey(code));
-  if (savedToken && (!savedName || savedName === name)) {
+  const claim = readStore(claimKey(code));
+  const usingClaim = Boolean(claim && !savedToken);
+  if (usingClaim) {
+    body.token = claim;
+  } else if (savedToken && (!savedName || savedName === name)) {
     body.token = savedToken;
   }
 
@@ -1595,16 +1608,21 @@ async function handleJoin(event) {
       method: "POST",
       body,
     });
+    if (usingClaim) clearClaim(code);
     if (data && (data.pending === true || (data.member && data.member.state === "pending"))) {
       showPending(code, data);
     } else {
       enterRoom(code, data);
     }
   } catch (error) {
+    const reason = error.data && error.data.error;
+    if (usingClaim && (error.status === 401 || (error.status === 400 && reason === "bad_token"))) {
+      clearClaim(code);
+    }
     if (error.status === 404) {
       setFormError(joinError, "No room with that code. Check it and try again.");
     } else if (error.status === 409) {
-      if (body.token) {
+      if (body.token && !usingClaim) {
         removeStore(tokenKey(code));
         setFormError(joinError, "Your previous session expired and that name is taken. Pick another name.");
       } else {
