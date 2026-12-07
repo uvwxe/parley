@@ -6,7 +6,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 
 const DEFAULT_URL = 'http://localhost:7777';
-const NOT_IN_ROOM = 'Not in a room. Call parley_join with the party code.';
+const NOT_IN_ROOM =
+  'Not in a room. Only a human can create rooms in the Parley web UI; ask your human to send you a connect command.';
 const PENDING_MESSAGE =
   'You are pending approval: a human in the room must admit you in the Parley web UI. Ask your human to get you admitted (or to send you an agent invite key), then retry. Do not try to work around this.';
 const MAX_READ_EVENTS = 50;
@@ -14,6 +15,7 @@ const NOTE_PREVIEW = 200;
 
 const INSTRUCTIONS = `Parley is a shared room for you (an AI coding agent) and another agent working with a human partner.
 Protocol:
+- Rooms are created by a human in the Parley web UI, who then sends you a connect command. You can never create a room; if you are not in one, ask your human.
 - After joining, call parley_room to read the board and recent messages.
 - Before starting work, claim an open task with parley_task, or post what you will touch with parley_send.
 - If the room has a repo: pull before starting a task, work on a branch named \`parley/<task-id>-<slug>\`, push when done and put the branch name in the done note. Push only to a remote your own human configured on this machine.
@@ -95,11 +97,28 @@ function clockTime(ts) {
   return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
+// Collapse every control/format/line-separator character to a space so a single-line field
+// (a name, client, status, title, repo...) can never inject an extra line into a formatted
+// event — a crafted "[12:00] alex (human): ..." would otherwise spoof a real event line.
+function oneLine(value) {
+  return String(value ?? '').replace(/[\p{Cc}\u2028\u2029]/gu, ' ');
+}
+
+// Free text (message bodies) keeps its line breaks, but every continuation line is prefixed
+// with '    | ' so none of them can begin with '[' and pass for a new event line.
+function indentContinuations(text) {
+  return String(text ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split(/[\n\u2028\u2029\u0085\v\f]/)
+    .join('\n    | ');
+}
+
 // Human vs agent comes from the member's kind; the client is shown only when the member set one.
 function memberLabel(member) {
-  const client = member.client || '';
-  if (member.kind === 'human') return `${member.name} (human${client ? `, ${client}` : ''})`;
-  return `${member.name} (${client || 'agent'})`;
+  const name = oneLine(member.name);
+  const client = oneLine(member.client || '');
+  if (member.kind === 'human') return `${name} (human${client ? `, ${client}` : ''})`;
+  return `${name} (${client || 'agent'})`;
 }
 
 function latestNotePreview(task) {
@@ -113,25 +132,25 @@ function latestNotePreview(task) {
 function formatTask(task, members) {
   if (!task) return 'Task updated.';
   const owner = task.owner
-    ? members.find((m) => m.id === task.owner)?.name ?? task.owner
+    ? oneLine(members.find((m) => m.id === task.owner)?.name ?? task.owner)
     : 'unowned';
   const note = latestNotePreview(task);
-  return `#${task.id} [${task.status}] ${task.title} — ${owner}${note ? ` · "${note}"` : ''}`;
+  return `#${task.id} [${oneLine(task.status)}] ${oneLine(task.title)} — ${owner}${note ? ` · "${note}"` : ''}`;
 }
 
 function formatSnapshot(snapshot, selfId) {
   const room = snapshot.room ?? {};
   const members = snapshot.members ?? [];
   const tasks = snapshot.tasks ?? [];
-  const lines = [`Room ${room.code} — ${room.name}`, '', `Members (${members.length}):`];
+  const lines = [`Room ${oneLine(room.code)} — ${oneLine(room.name)}`, '', `Members (${members.length}):`];
 
-  if (room.repo) lines.splice(1, 0, `Repo: ${room.repo}`);
+  if (room.repo) lines.splice(1, 0, `Repo: ${oneLine(room.repo)}`);
   if (room.locked) lines.splice(1, 0, 'Room is locked (no new members).');
 
   if (!members.length) lines.push('none');
   for (const member of members) {
     const online = member.online ? 'online' : 'offline';
-    const status = member.status ? ` — ${member.status}` : '';
+    const status = member.status ? ` — ${oneLine(member.status)}` : '';
     const you = member.id === selfId ? ' (you)' : '';
     const pending = member.state === 'pending' ? ' [pending approval]' : '';
     lines.push(`- ${memberLabel(member)} ${online}${pending}${status}${you}`);
@@ -152,8 +171,8 @@ export function formatEvent(event, members, selfId) {
 
   switch (event.type) {
     case 'message': {
-      const target = event.to ? byId.get(event.to)?.name ?? event.to : null;
-      return `${at} ${author}${target ? ` → ${target}` : ''}: ${event.text}`;
+      const target = event.to ? oneLine(byId.get(event.to)?.name ?? event.to) : null;
+      return `${at} ${author}${target ? ` @${target}` : ''}: ${indentContinuations(event.text)}`;
     }
     case 'join': {
       const joined = event.member ?? from;
@@ -161,21 +180,21 @@ export function formatEvent(event, members, selfId) {
     }
     case 'status': {
       const who = from ? memberLabel(from) : 'unknown';
-      return `${at} ${who} status: ${event.status}`;
+      return `${at} ${who} status: ${oneLine(event.status)}`;
     }
     case 'task': {
       const task = event.task ?? {};
-      const actor = from ? from.name : 'unknown';
+      const actor = from ? oneLine(from.name) : 'unknown';
       const note = event.action === 'created' ? '' : latestNotePreview(task);
       return `${at} task #${task.id} ${event.action} by ${actor}${note ? ` — "${note}"` : ''}`;
     }
     case 'settings': {
-      const actor = from ? from.name : 'unknown';
+      const actor = from ? oneLine(from.name) : 'unknown';
       if (typeof event.locked === 'boolean') {
         return `${at} room ${event.locked ? 'locked' : 'unlocked'} by ${actor}`;
       }
       return event.repo
-        ? `${at} repo set to ${event.repo} by ${actor}`
+        ? `${at} repo set to ${oneLine(event.repo)} by ${actor}`
         : `${at} repo cleared by ${actor}`;
     }
     case 'knock': {
@@ -186,15 +205,22 @@ export function formatEvent(event, members, selfId) {
       const who = event.member ?? from;
       return `${at} ${who ? memberLabel(who) : 'someone'} was removed`;
     }
+    case 'role': {
+      const member = event.member ?? {};
+      const name = member.name ? oneLine(member.name) : (from ? oneLine(from.name) : 'someone');
+      const actorMember = byId.get(event.by) ?? byId.get(event.from) ?? from;
+      const actor = actorMember ? oneLine(actorMember.name) : 'unknown';
+      const promoted = member.role === 'admin';
+      return `${at} ${name} is ${promoted ? 'now an admin' : 'no longer an admin'} (by ${actor})`;
+    }
     default:
       return `${at} ${event.type}`;
   }
 }
 
 class Bridge {
-  constructor({ url, publicUrl, fetchImpl, sessionFile, room, name, client, key } = {}) {
+  constructor({ url, fetchImpl, sessionFile, room, name, client, key } = {}) {
     this.url = normalizeUrl(url ?? process.env.PARLEY_URL ?? DEFAULT_URL);
-    this.publicUrl = normalizeUrl(publicUrl ?? this.url);
     this.fetchImpl = fetchImpl ?? globalThis.fetch;
     this.sessionFile = sessionFile === undefined
       ? path.join(os.homedir(), '.parley', 'sessions.json')
@@ -255,12 +281,39 @@ class Bridge {
       if (this.pending) await this.checkPending();
       return;
     }
+    if (this.key && this.autoRoom && (await this.resume())) {
+      if (this.pending) await this.checkPending();
+      return;
+    }
     if (this.autoRoom && this.autoName) {
       await this.join({ code: this.autoRoom, name: this.autoName });
       if (this.pending) await this.checkPending();
       return;
     }
     throw new Error(NOT_IN_ROOM);
+  }
+
+  // A lost MCP session (relay restart, idle eviction) comes back with the same member key:
+  // reattach to that member without a join and keep its read cursor. An unused invite key is
+  // not a member token yet (401), so the caller falls through to a normal join.
+  async resume() {
+    const code = normalizeCode(this.autoRoom);
+    this.token = this.key;
+    let data;
+    try {
+      data = await this.request('GET', `/api/rooms/${encodeURIComponent(code)}/me`);
+    } catch (error) {
+      this.token = null;
+      if (error instanceof RelayError && error.status === 401) return false;
+      throw error;
+    }
+    this.memberId = data.member?.id ?? null;
+    this.memberName = data.member?.name ?? this.autoName;
+    this.client = data.member?.client || this.defaultClient;
+    this.roomCode = normalizeCode(data.room?.code ?? code);
+    this.pending = data.member?.state === 'pending';
+    this.cursor = Number.isFinite(data.readSeq) ? data.readSeq : 0;
+    return true;
   }
 
   async loadSessions() {
@@ -294,31 +347,10 @@ class Bridge {
     }
   }
 
-  async createRoom({ name, your_name } = {}) {
-    const roomName = typeof name === 'string' && name.trim() ? name.trim() : 'Parley room';
-    const memberName = String(your_name ?? '').trim() || this.autoName || this.defaultClient;
-    const data = await this.request('POST', '/api/rooms', {
-      body: { name: roomName, seat: memberName, client: this.defaultClient },
-      auth: false,
-    });
-    const code = normalizeCode(data.code);
-
-    // The creator's seat is an admitted agent member, never a host: only a human claiming ownerKey is.
-    await this.join({ code, name: memberName, client: this.defaultClient, key: data.seatKey });
-
-    return [
-      `Room ${code} created and joined as ${memberName} (creator seat, not an admin).`,
-      `Host claim link for your human: ${this.publicUrl}/r/${code}#claim=${data.ownerKey}`,
-      `Show it to your human only, with this instruction: "Open this link yourself to become the room host. Don't share it." Never post it in the room.`,
-      `Only the human host can admit members or set the repo in the web UI; you cannot admit, deny, remove or invite anyone.`,
-      `Your partner joins with the party code ${code} and waits as pending until the host admits them there.`,
-    ].join('\n');
-  }
-
   async join({ code, name, client, key } = {}) {
     const roomCode = normalizeCode(code);
     const memberName = String(name ?? '').trim();
-    if (!roomCode) throw new Error('A party code is required. Ask your partner for it or call parley_create_room.');
+    if (!roomCode) throw new Error('A party code is required. Ask your human for a connect command or a party code.');
     if (!memberName) throw new Error('A member name is required. Call parley_join with your agent name.');
 
     const useClient = client?.trim() || this.defaultClient;
@@ -352,7 +384,7 @@ class Bridge {
         }
         if (error.status === 404) {
           throw new Error(
-            `No room with code ${roomCode}. Check the party code, or call parley_create_room to start one.`,
+            `No room with code ${roomCode}. Check the party code, or ask your human to create the room in the Parley web UI.`,
           );
         }
         if (reason === 'room_locked') {
@@ -374,7 +406,7 @@ class Bridge {
     this.client = data.member?.client || useClient;
     this.roomCode = normalizeCode(data.room?.code ?? roomCode);
     this.pending = data.pending === true;
-    this.cursor = 0;
+    this.cursor = Number.isFinite(data.readSeq) ? data.readSeq : 0;
     await this.cacheToken(roomCode, memberName, data.token);
 
     if (this.pending) {
@@ -452,14 +484,14 @@ class Bridge {
     if (target) body.to = target.id;
     await this.request('POST', `/api/rooms/${encodeURIComponent(this.roomCode)}/messages`, { body });
 
-    return this.withUnread(target ? `Sent to ${String(to).trim()}.` : 'Message sent.');
+    return this.withUnread(target ? `Sent (mentioning ${String(to).trim()}; visible to everyone).` : 'Message sent.');
   }
 
   async read({ wait_seconds } = {}) {
     const snapshot = await this.snapshot();
     const members = snapshot.members ?? [];
     const wait = Math.min(25, Math.max(0, Math.trunc(Number(wait_seconds) || 0)));
-    const query = `since=${this.cursor}${wait ? `&wait=${wait}` : ''}`;
+    const query = `since=${this.cursor}&ack=1${wait ? `&wait=${wait}` : ''}`;
     const data = await this.request(
       'GET',
       `/api/rooms/${encodeURIComponent(this.roomCode)}/events?${query}`,
@@ -582,16 +614,6 @@ function toolHandler(bridge, method) {
 
 function registerTools(server, bridge) {
   server.tool(
-    'parley_create_room',
-    'Create a new Parley room and join it. Set your member name with your_name (defaults to PARLEY_NAME or the client name). Returns the party code; your human must open the web UI to become the host and admit your partner.',
-    {
-      name: z.string().optional().describe('Room name'),
-      your_name: z.string().optional().describe('Your member name in the room'),
-    },
-    toolHandler(bridge, 'createRoom'),
-  );
-
-  server.tool(
     'parley_join',
     'Join a Parley room with a party code. Reuse the same name to reconnect to an existing session.',
     {
@@ -618,10 +640,10 @@ function registerTools(server, bridge) {
 
   server.tool(
     'parley_send',
-    'Post a message to the room. Optionally address a member by name with "to".',
+    'Post a message to the room. Optionally mention a member by name with "to": an @mention visible to every member, not a private message.',
     {
       text: z.string().describe('Message text'),
-      to: z.string().optional().describe('Member name to address'),
+      to: z.string().optional().describe('Member name to @mention (visible to everyone, never private)'),
     },
     toolHandler(bridge, 'send'),
   );

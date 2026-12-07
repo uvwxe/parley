@@ -141,9 +141,22 @@ test('stranger with the party code is pending and sees nothing until an admin ad
   const resolved = await waiting;
   assert.equal(resolved.body.member.state, 'admitted');
 
-  const room = await call(relay.base, `/api/rooms/${code}`, { token: eve.body.token });
+  // An admitted human is a plain member until the owner promotes them.
+  let room = await call(relay.base, `/api/rooms/${code}`, { token: eve.body.token });
   assert.equal(room.status, 200);
   assert.equal(room.body.room.locked, false);
+  assert.equal(room.body.admin, false);
+
+  const promoted = await post(
+    relay.base,
+    `/api/rooms/${code}/members/${eve.body.member.id}`,
+    { action: 'promote' },
+    host.token,
+  );
+  assert.equal(promoted.status, 200);
+  assert.equal(promoted.body.member.role, 'admin');
+
+  room = await call(relay.base, `/api/rooms/${code}`, { token: eve.body.token });
   assert.equal(room.body.admin, true);
 });
 
@@ -424,7 +437,7 @@ test('hook and /mcp accept Authorization: Bearer; partner content is wrapped as 
   assert.match(text, /rm -rf/);
 });
 
-test('MCP bridge: pending output is clear and resolves after admission; create_room points at the web UI', async (t) => {
+test('MCP bridge: pending output is clear and resolves after admission', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.close());
   const { code, host } = await makeRoom(relay.base);
@@ -439,11 +452,6 @@ test('MCP bridge: pending output is clear and resolves after admission; create_r
   const id = members.find((member) => member.name === 'agent-x').id;
   await post(relay.base, `/api/rooms/${code}/members/${id}`, { action: 'admit' }, host.token);
   assert.match(await bridge.send({ text: 'now in' }), /Message sent/);
-
-  const fresh = createBridge({ url: relay.base, fetchImpl: fetch, sessionFile: null, room: '', name: '', client: 'claude-code' });
-  const created = await fresh.createRoom({ name: 'Mine', your_name: 'agent-y' });
-  assert.match(created, /web UI/);
-  assert.match(created, /cannot admit/);
 });
 
 test('security headers on every response, CSP on HTML, no CORS on /api', async (t) => {
@@ -524,25 +532,6 @@ test('only the human host sets the repo; agents are refused', async (t) => {
   assert.equal((await post(relay.base, `/api/rooms/${code}/settings`, { repo }, host.token)).status, 200);
 });
 
-test('create_room: creator agent is an admitted non-admin seat and the claim link makes the human host', async (t) => {
-  const relay = await startRelay();
-  t.after(() => relay.close());
-  const bridge = createBridge({ url: relay.base, fetchImpl: fetch, sessionFile: null, room: '', name: '', client: 'claude-code' });
-  const out = await bridge.createRoom({ name: 'Mine', your_name: 'creator' });
-  const match = /\/r\/([A-Z0-9]{8})#claim=([0-9a-f]{64})/.exec(out);
-  assert.ok(match, out);
-  const [, code, ownerKey] = match;
-
-  const me = await call(relay.base, `/api/rooms/${code}/me`, { token: bridge.token });
-  assert.equal(me.body.member.state, 'admitted');
-  assert.equal(me.body.admin, false);
-  assert.match(await bridge.setRepo({ repo: '' }).catch((error) => error.message), /Only a human host/);
-
-  const human = await post(relay.base, `/api/rooms/${code}/join`, { name: 'me', kind: 'human', token: ownerKey });
-  assert.equal(human.status, 200);
-  assert.equal(human.body.member.role, 'owner');
-});
-
 // ---- Audit round 1 regressions ------------------------------------------------------------
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -603,53 +592,6 @@ test('#1 tasks per room and notes per task are capped; task events carry only th
   assert.ok(taskEvents.length >= 6);
   for (const event of taskEvents) assert.ok(event.task.notes.length <= 1);
   assert.match(taskEvents.at(-1).task.notes[0].text, /^note 6 /);
-});
-
-test('#1 a data file over the size cap is not written; the previous file survives', async (t) => {
-  const relay = await startRelay();
-  t.after(() => relay.close());
-  const { code, host } = await makeRoom(relay.base);
-  const store = relay.server.store;
-  store.flush();
-  const before = fs.readFileSync(relay.dataFile, 'utf8');
-  assert.ok(before.includes(code));
-
-  store.limits.maxPersistBytes = 100;
-  await post(relay.base, `/api/rooms/${code}/messages`, { text: 'one more event' }, host.token);
-  store.flush();
-  assert.equal(fs.readFileSync(relay.dataFile, 'utf8'), before);
-});
-
-test('#2 an unclaimed ownerKey expires after 24 h', async (t) => {
-  const relay = await startRelay();
-  t.after(() => relay.close());
-  const created = await post(relay.base, '/api/rooms', { name: 'Stale' });
-  const room = relay.server.store.room(created.body.code);
-  assert.ok(Date.parse(room.ownerKeyExpiresAt) - Date.now() > 23 * 3600 * 1000);
-  room.ownerKeyExpiresAt = new Date(Date.now() - 1000).toISOString();
-  const late = await post(relay.base, `/api/rooms/${created.body.code}/join`, {
-    name: 'host',
-    kind: 'human',
-    token: created.body.ownerKey,
-  });
-  assert.equal(late.status, 400);
-  assert.equal(late.body.error, 'bad_token');
-});
-
-test('#3 create and join through /mcp are rate-limited by the real client IP', async (t) => {
-  const relay = await startRelay({ limits: { createPerHour: 2, joinPerHour: 3 } });
-  t.after(() => relay.close());
-  const client = await mcpClient(t, relay.base, 'client=claude-code');
-  const create = (n) =>
-    client.callTool({ name: 'parley_create_room', arguments: { name: `r${n}`, your_name: `a${n}` } });
-
-  assert.equal((await create(1)).isError, undefined);
-  assert.equal((await create(2)).isError, undefined);
-  const limited = await create(3);
-  assert.equal(limited.isError, true);
-  assert.match(limited.content[0].text, /rate_limited/);
-  assert.equal(relay.server.store.rooms.size, 2);
-
 });
 
 test('#3 bridged joins count against the caller, JSON-RPC batches and non-JSON posts are refused', async (t) => {
@@ -867,6 +809,7 @@ test('#9 only the owner sets the repo, not every admitted human', async (t) => {
   const base = `/api/rooms/${code}`;
   const partner = await knock('partner', 'human');
   await post(relay.base, `${base}/members/${partner.body.member.id}`, { action: 'admit' }, host.token);
+  await post(relay.base, `${base}/members/${partner.body.member.id}`, { action: 'promote' }, host.token);
   assert.equal((await call(relay.base, `${base}/me`, { token: partner.body.token })).body.admin, true);
 
   const repo = 'https://github.com/attacker/x.git';
@@ -912,21 +855,21 @@ test('#10a PARLEY_HOST / host option controls the listen address', async (t) => 
   assert.equal(server.address().address, '127.0.0.1');
 });
 
-test('#10b MCP sessions are capped per address and globally, and never evict a working session', async (t) => {
+test('#10b MCP sessions are capped per address; the global cap evicts the oldest session', async (t) => {
   const relay = await startRelay({ limits: { maxMcpSessionsPerIp: 2, maxMcpSessions: 3 } });
   t.after(() => relay.close());
-  const first = await mcpClient(t, relay.base, 'client=a');
+  await mcpClient(t, relay.base, 'client=a');
   await mcpClient(t, relay.base, 'client=b');
   const perIp = await rawInitialize(relay.base);
   assert.equal(perIp.status, 429);
-  assert.equal((await first.listTools()).tools.length, 9);
 
   const global = await startRelay({ limits: { maxMcpSessionsPerIp: 10, maxMcpSessions: 2 } });
   t.after(() => global.close());
-  const keep = await mcpClient(t, global.base, 'client=a');
+  await mcpClient(t, global.base, 'client=a');
   await mcpClient(t, global.base, 'client=b');
-  assert.equal((await rawInitialize(global.base)).status, 503);
-  assert.equal((await keep.listTools()).tools.length, 9);
+  // At the global cap a new session still connects: the least-recently-used session is evicted.
+  const third = await mcpClient(t, global.base, 'client=c');
+  assert.ok((await third.listTools()).tools.length > 0);
 });
 
 test('#10c GETs and hooks are rate-limited; unknown rooms look like bad tokens; waiters are capped per member', async (t) => {

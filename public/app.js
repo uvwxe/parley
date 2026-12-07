@@ -15,7 +15,6 @@ const createRepo = document.getElementById("create-repo");
 const createName = document.getElementById("create-name");
 const joinCode = document.getElementById("join-code");
 const joinName = document.getElementById("join-name");
-const claimNote = document.getElementById("claim-note");
 const createError = document.getElementById("create-error");
 const joinError = document.getElementById("join-error");
 const landingNotice = document.getElementById("landing-notice");
@@ -96,7 +95,6 @@ const state = {
 const copyTimers = new WeakMap();
 let toastTimer = null;
 let connectKeys = null;
-let claimKey = null;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -131,22 +129,12 @@ function codeFromPath() {
   }
 }
 
-function takeClaimKey() {
-  if (!location.hash.startsWith("#claim=")) return "";
-  const raw = location.hash.slice("#claim=".length);
-  let key = raw;
-  try {
-    key = decodeURIComponent(raw);
-  } catch {
-    key = raw;
-  }
-  history.replaceState(history.state, "", `${location.pathname}${location.search}`);
-  return key;
+function claimKey(code) {
+  return `parley.claim.${code}`;
 }
 
-function clearClaim() {
-  claimKey = null;
-  claimNote.hidden = true;
+function clearClaim(code) {
+  if (code) removeStore(claimKey(code));
 }
 
 function readStore(key) {
@@ -262,7 +250,9 @@ function errorMessage(error, fallback) {
     room_locked: "This room is locked.",
     pending_approval: "Waiting for the host to let you in.",
     too_many_pending: "Too many people are waiting to join. Try again in a bit.",
-    not_admin: "Only a human in the room can do that.",
+    not_admin: "Only the host or an admin can do that.",
+    cannot_promote: "Only admitted humans can be made admin.",
+    owner_protected: "The host cannot be demoted.",
     task_not_found: "That task no longer exists.",
     task_not_done: "Only a completed task can be reopened.",
     not_owner: "Only the task owner can do that.",
@@ -327,7 +317,12 @@ function isCurrent(session) {
 function isAdmin() {
   const me = state.me;
   if (!me) return false;
-  return me.role === "owner" || (me.kind === "human" && me.state === "admitted");
+  return me.state === "admitted" && (me.role === "owner" || me.role === "admin");
+}
+
+function isOwner() {
+  const me = state.me;
+  return Boolean(me && me.state === "admitted" && me.role === "owner");
 }
 
 function isPendingMember(member) {
@@ -420,7 +415,6 @@ async function pendingLoop(pending) {
 
 function showLanding({ prefillCode, notice } = {}) {
   stopPending();
-  clearClaim();
   roomView.hidden = true;
   pendingView.hidden = true;
   closeConnectDialog();
@@ -535,7 +529,7 @@ async function openConnectDialog() {
 
   if (!isAdmin()) {
     setSetupSnippets("");
-    setFormError(connectError, "Only a human in the room can create agent seats");
+    setFormError(connectError, "Only the host or an admin can create agent seats");
     return;
   }
 
@@ -576,7 +570,7 @@ async function openConnectDialog() {
     setFormError(
       connectError,
       error.status === 403
-        ? "Only a human in the room can create agent seats"
+        ? "Only the host or an admin can create agent seats"
         : errorMessage(error, "Could not create agent seats. Try again."),
     );
   }
@@ -717,6 +711,8 @@ function renderMembers() {
     if (state.me && member.id === state.me.id) top.append(el("span", "member-you", "you"));
     const kind = member.kind === "agent" ? "agent" : "human";
     top.append(el("span", `badge badge-${kind}`, kind));
+    if (member.role === "owner") top.append(el("span", "badge badge-role", "host"));
+    else if (member.role === "admin") top.append(el("span", "badge badge-role", "admin"));
     item.append(top);
 
     if (member.client) {
@@ -730,14 +726,36 @@ function renderMembers() {
       el("p", `member-status${status ? "" : " is-empty"}`, status || "No status yet"),
     );
 
-    if (isAdmin() && state.me && member.id !== state.me.id && member.role !== "owner") {
+    const canRemove = isAdmin() && state.me && member.id !== state.me.id && member.role !== "owner";
+    const canToggleRole = isOwner()
+      && member.kind === "human"
+      && (member.role === "member" || member.role === "admin");
+    if (canRemove || canToggleRole) {
       const actions = el("div", "member-actions");
-      const remove = el("button", "btn btn-secondary btn-small member-remove", "Remove");
-      remove.type = "button";
-      remove.dataset.memberId = String(member.id);
-      remove.dataset.memberAction = "remove";
-      remove.setAttribute("aria-label", `Remove ${member.name || "member"} from the room`);
-      actions.append(remove);
+      if (canRemove) {
+        const remove = el("button", "btn btn-secondary btn-small member-remove", "Remove");
+        remove.type = "button";
+        remove.dataset.memberId = String(member.id);
+        remove.dataset.memberAction = "remove";
+        remove.setAttribute("aria-label", `Remove ${member.name || "member"} from the room`);
+        actions.append(remove);
+      }
+      if (canToggleRole) {
+        const isRoleAdmin = member.role === "admin";
+        const roleButton = el(
+          "button",
+          "btn btn-secondary btn-small member-role",
+          isRoleAdmin ? "Remove admin" : "Make admin",
+        );
+        roleButton.type = "button";
+        roleButton.dataset.memberId = String(member.id);
+        roleButton.dataset.memberAction = isRoleAdmin ? "demote" : "promote";
+        roleButton.setAttribute(
+          "aria-label",
+          `${isRoleAdmin ? "Remove admin" : "Make admin"} for ${member.name || "member"}`,
+        );
+        actions.append(roleButton);
+      }
       item.append(actions);
     }
 
@@ -940,7 +958,9 @@ function buildMessageItem(event) {
   if (member && member.client) head.append(el("span", "msg-client", member.client));
   if (event.to !== null && event.to !== undefined) {
     const target = state.people.get(event.to);
-    head.append(el("span", "mention-chip", `@${(target && target.name) || "member"}`));
+    const chip = el("span", "mention-chip", `@${(target && target.name) || "member"}`);
+    chip.title = "Mention — visible to everyone";
+    head.append(chip);
   }
   head.append(el("time", "msg-time", formatTime(event.ts)));
   card.append(head);
@@ -994,6 +1014,14 @@ function buildSystemItem(event) {
     } else {
       text.append(document.createTextNode(" left the room"));
     }
+  } else if (event.type === "role") {
+    const target = event.member || member;
+    const by = state.people.get(event.by);
+    const promoted = target.role === "admin";
+    text.append(el("strong", null, (by && by.name) || "The host"));
+    text.append(document.createTextNode(promoted ? " made " : " removed "));
+    text.append(el("strong", null, (target && target.name) || name));
+    text.append(document.createTextNode(promoted ? " an admin" : " as admin"));
   } else {
     text.append(el("strong", null, name));
     text.append(document.createTextNode(event.type ? ` · ${event.type}` : " · room update"));
@@ -1098,6 +1126,11 @@ function applyEvent(event, render) {
     }
   } else if (event.type === "task" && event.task && event.task.id !== undefined) {
     state.tasks.set(event.task.id, event.task);
+  } else if (event.type === "role" && event.member && event.member.id) {
+    const member = { ...event.member };
+    state.people.set(member.id, member);
+    state.members.set(member.id, member);
+    if (state.me && member.id === state.me.id) state.me = { ...state.me, ...member };
   } else if (event.type === "settings") {
     const patch = {};
     if (typeof event.repo === "string") patch.repo = event.repo;
@@ -1121,6 +1154,14 @@ function applyEvent(event, render) {
     renderKnocks();
   } else if (event.type === "status") {
     renderMembers();
+  } else if (event.type === "role") {
+    renderMembers();
+    renderMentionOptions();
+    renderKnocks();
+    if (state.me && event.member && event.member.id === state.me.id) {
+      renderRoomHeader();
+      closeConnectDialog();
+    }
   } else if (event.type === "settings") {
     renderRoomHeader();
   } else if (event.type === "task") {
@@ -1305,13 +1346,13 @@ function enterRoom(code, data, { created = false, repo = "" } = {}) {
     throw new Error("The relay returned an invalid join response.");
   }
 
-  clearClaim();
+  const roomCode = normalizeCode((data.room && data.room.code) || code);
+  clearClaim(roomCode);
   leaveRoom();
   state.session += 1;
   const session = state.session;
 
   const member = { ...data.member, online: data.member.online !== false };
-  const roomCode = normalizeCode((data.room && data.room.code) || code);
   state.inRoom = true;
   state.active = true;
   state.code = roomCode;
@@ -1394,6 +1435,37 @@ async function restoreSession(code, token, name) {
   }
 }
 
+async function restoreClaim(code, claim, name) {
+  state.restoring = true;
+  const restore = withBusy(joinForm.querySelector('button[type="submit"]'), "Claiming…");
+  try {
+    const data = await api(`/api/rooms/${encodeURIComponent(code)}/join`, {
+      method: "POST",
+      body: { name, kind: "human", client: "web", token: claim },
+    });
+    if (codeFromPath() !== code) return;
+    clearClaim(code);
+    if (data && (data.pending === true || (data.member && data.member.state === "pending"))) {
+      showPending(code, data);
+    } else {
+      enterRoom(code, data);
+    }
+  } catch (error) {
+    if (error.status === 404 || error.status === 401 || (error.status === 400 && error.data && error.data.error === "bad_token")) {
+      clearClaim(code);
+    }
+    if (codeFromPath() === code) {
+      const notice = error.status === 404
+        ? "That room could not be found."
+        : "Could not claim this room. Create it again and keep this tab open.";
+      showLanding({ prefillCode: code, notice });
+    }
+  } finally {
+    state.restoring = false;
+    restore();
+  }
+}
+
 async function handleCreate(event) {
   event.preventDefault();
   if (state.busyCreate || state.busyJoin || state.restoring) return;
@@ -1419,10 +1491,14 @@ async function handleCreate(event) {
       throw new Error("The relay returned no room code.");
     }
     createdCode = room.code;
+    writeStore(claimKey(room.code), room.ownerKey);
+    writeStore(nameKey(room.code), name);
+    writeStore("parley.name", name);
     const data = await api(`/api/rooms/${encodeURIComponent(room.code)}/join`, {
       method: "POST",
       body: { name, kind: "human", client: "web", token: room.ownerKey },
     });
+    clearClaim(room.code);
     if (data && (data.pending === true || (data.member && data.member.state === "pending"))) {
       showPending(room.code, data);
     } else {
@@ -1433,6 +1509,9 @@ async function handleCreate(event) {
     }
   } catch (error) {
     if (createdCode) {
+      if (error.status === 401 || (error.status === 400 && error.data && error.data.error === "bad_token")) {
+        clearClaim(createdCode);
+      }
       joinCode.value = normalizeCode(createdCode);
       joinName.value = name;
     }
@@ -1502,9 +1581,7 @@ async function handleJoin(event) {
   const body = { name, kind: "human", client: "web" };
   const savedToken = readStore(tokenKey(code));
   const savedName = readStore(nameKey(code));
-  if (claimKey) {
-    body.token = claimKey;
-  } else if (savedToken && (!savedName || savedName === name)) {
+  if (savedToken && (!savedName || savedName === name)) {
     body.token = savedToken;
   }
 
@@ -1518,7 +1595,6 @@ async function handleJoin(event) {
       method: "POST",
       body,
     });
-    clearClaim();
     if (data && (data.pending === true || (data.member && data.member.state === "pending"))) {
       showPending(code, data);
     } else {
@@ -1526,22 +1602,17 @@ async function handleJoin(event) {
     }
   } catch (error) {
     if (error.status === 404) {
-      clearClaim();
       setFormError(joinError, "No room with that code. Check it and try again.");
     } else if (error.status === 409) {
-      if (body.token && !claimKey) {
+      if (body.token) {
         removeStore(tokenKey(code));
         setFormError(joinError, "Your previous session expired and that name is taken. Pick another name.");
       } else {
         setFormError(joinError, "That name is already in this room. Pick another name.");
       }
     } else if (error.status === 401) {
-      clearClaim();
       removeStore(tokenKey(code));
       setFormError(joinError, "Room not found or access revoked");
-    } else if (error.status === 400 && claimKey && error.data && error.data.error === "bad_token") {
-      clearClaim();
-      setFormError(joinError, "This claim link is not valid. Ask the host for a new one.");
     } else {
       setFormError(joinError, errorMessage(error, "Could not join the room."));
     }
@@ -1680,14 +1751,22 @@ function deleteMapEntry(map, id) {
 }
 
 async function runMemberAction(memberId, action, button) {
-  if (!state.active || !isAdmin()) return;
+  if (!state.active) return;
+  const needsOwner = action === "promote" || action === "demote";
+  if (needsOwner ? !isOwner() : !isAdmin()) return;
   button.disabled = true;
   try {
-    await roomRequest(`/members/${encodeURIComponent(memberId)}`, {
+    const data = await roomRequest(`/members/${encodeURIComponent(memberId)}`, {
       method: "POST",
       body: { action },
     });
     if (!state.active) return;
+    if (data && data.member && data.member.id) {
+      const member = { ...data.member };
+      state.people.set(member.id, member);
+      state.members.set(member.id, member);
+      if (state.me && member.id === state.me.id) state.me = { ...state.me, ...member };
+    }
     if (action === "admit" || action === "deny") deleteMapEntry(state.knocks, memberId);
     if (action === "remove" || action === "deny") deleteMapEntry(state.members, memberId);
     renderMembers();
@@ -1908,7 +1987,6 @@ function bindEvents() {
 }
 
 function init() {
-  const claim = takeClaimKey();
   bindEvents();
   insecureBanner.hidden = !(
     location.protocol === "http:"
@@ -1927,10 +2005,10 @@ function init() {
     const name = readStore(nameKey(code)) || lastName;
     if (name) joinName.value = name;
     const token = readStore(tokenKey(code));
+    const claim = readStore(claimKey(code));
     showLanding({ prefillCode: code });
-    if (claim) {
-      claimKey = claim;
-      claimNote.hidden = false;
+    if (claim && !token) {
+      void restoreClaim(code, claim, name || "Host");
     } else if (token && name) {
       void restoreSession(code, token, name);
     }

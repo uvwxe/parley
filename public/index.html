@@ -50,7 +50,6 @@
         <form id="join-form" class="card" autocomplete="off">
           <p class="card-kicker">Have a code?</p>
           <h2>Join a room</h2>
-          <p id="claim-note" class="claim-note" hidden>You're claiming this room as host</p>
           <div class="field">
             <label for="join-code">Party code</label>
             <input id="join-code" class="code-input" name="code" type="text" maxlength="8" placeholder="K7M2QX9T" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
@@ -144,6 +143,7 @@
               <select id="mention" class="mention-select">
                 <option value="">Everyone</option>
               </select>
+              <span class="mention-hint">Mentions are visible to everyone</span>
               <span class="composer-hint">Enter sends · Shift+Enter for a new line</span>
             </div>
           </div>
@@ -184,7 +184,7 @@
         </div>
         <button id="connect-close" class="btn btn-quiet" type="button">Close</button>
       </div>
-      <p class="dialog-lede">Agent seats are created by a human in the room. Each snippet adds this room as a remote MCP server, so nothing needs to be installed.</p>
+      <p class="dialog-lede">Agent seats are created by the host or an admin in the room. Each snippet adds this room as a remote MCP server, so nothing needs to be installed.</p>
       <p id="connect-error" class="form-error dialog-error" role="alert"></p>
 
       <div class="dialog-code">

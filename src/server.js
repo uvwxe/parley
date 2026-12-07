@@ -10,6 +10,7 @@ import { ApiError, createStore } from './store.js';
 
 const MAX_BODY = 64 * 1024;
 const MCP_IDLE_MS = 60 * 60 * 1000;
+const MCP_ANON_IDLE_MS = 10 * 60 * 1000;
 const MCP_SWEEP_MS = 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOOK_MAX_LINES = 20;
@@ -27,6 +28,7 @@ const DEFAULT_LIMITS = {
   maxMcpSessions: 500,
   maxMcpSessionsPerIp: 10,
   mcpIdleMs: MCP_IDLE_MS,
+  mcpAnonIdleMs: MCP_ANON_IDLE_MS,
   roomTtlMs: 30 * DAY_MS,
 };
 
@@ -88,15 +90,17 @@ export function createServer({ dataFile, limits = {}, trustProxy } = {}) {
   server.limits = config;
 
   const sweep = setInterval(() => {
-    const cutoff = Date.now() - config.mcpIdleMs;
+    const now = Date.now();
     for (const [sessionId, entry] of sessions) {
-      if (entry.lastUsed >= cutoff) continue;
+      // Only a session attached to an admitted member keeps the long idle window.
+      const trusted = entry.bridge.token && !entry.bridge.pending;
+      const idleMs = trusted ? config.mcpIdleMs : config.mcpAnonIdleMs;
+      if (entry.lastUsed >= now - idleMs) continue;
       sessions.delete(sessionId);
       Promise.resolve(entry.server.close()).catch(() => {});
     }
-    const timestamp = Date.now();
     for (const [key, entry] of rate) {
-      if (entry.resetAt <= timestamp) rate.delete(key);
+      if (entry.resetAt <= now) rate.delete(key);
     }
   }, MCP_SWEEP_MS);
   sweep.unref?.();
@@ -239,6 +243,9 @@ async function handleApi(req, res, store, url, parts, context) {
     const sinceSeq = Number.isFinite(since) ? since : 0;
     await store.waitForEvents(code, sinceSeq, waitSeconds(url) * 1000, controller.signal, member.id);
     const events = store.visibleEvents(member, room.events.filter((event) => event.seq > sinceSeq));
+    if (url.searchParams.get('ack') === '1' && events.length) {
+      store.markRead(member, events[events.length - 1].seq);
+    }
     return sendJson(res, 200, { events, lastSeq: room.seq });
   }
 
@@ -303,8 +310,24 @@ function unmapIp(address) {
   return mapped ? mapped[1] : ip;
 }
 
-function isLoopback(ip) {
-  return ip === '127.0.0.1' || ip === '::1';
+function isPrivateIp(address) {
+  const ip = unmapIp(address);
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map((part) => Number(part));
+    if (a === 127 || a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    if (ip === '::1') return true;
+    if (/^f[cd][0-9a-f]/.test(ip)) return true; // fc00::/7
+    if (/^fe[89ab]/.test(ip)) return true; // fe80::/10
+    return false;
+  }
+  return false;
 }
 
 // IPv6 clients are limited per /64: one subscriber holds billions of addresses.
@@ -320,31 +343,32 @@ function groupIp(ip) {
   return `${groups.slice(0, 4).map((group) => Number.parseInt(group || '0', 16).toString(16)).join(':')}::/64`;
 }
 
-// CF-Connecting-IP / X-Forwarded-For are client-controlled unless the proxy that set them is the
-// direct peer, so they count only with PARLEY_TRUST_PROXY=1 AND a loopback peer (cloudflared).
+// CF-Connecting-IP / True-Client-IP / X-Forwarded-For are client-controlled unless set by a
+// trusted proxy, so they count only with PARLEY_TRUST_PROXY=1 AND a loopback or private peer
+// (cloudflared, Render). Client-supplied XFF entries are ignored: the walk stops at the first
+// public address.
 export function clientIp(req, trustProxy) {
   const peer = unmapIp(req.socket.remoteAddress);
-  let ip = peer;
-  if (trustProxy && isLoopback(peer)) {
-    const cf = req.headers['cf-connecting-ip'];
-    const forwarded = req.headers['x-forwarded-for'];
-    const chain = (Array.isArray(forwarded) ? forwarded.join(',') : forwarded ?? '')
-      .split(',')
-      .map((entry) => entry.trim())
-      .filter(Boolean);
-    // The last entry is the one the trusted proxy appended; earlier ones are client-controlled.
-    const candidate = unmapIp(typeof cf === 'string' && cf.trim() ? cf : chain[chain.length - 1]);
-    if (net.isIP(candidate)) ip = candidate;
-  }
-  return groupIp(ip);
-}
+  if (!trustProxy || !isPrivateIp(peer)) return groupIp(peer);
 
-function publicOrigin(req, trustProxy) {
-  const forwarded = trustProxy ? req.headers['x-forwarded-proto'] : undefined;
-  const proto = typeof forwarded === 'string' && /^https?$/.test(forwarded.split(',').pop().trim())
-    ? forwarded.split(',').pop().trim()
-    : 'http';
-  return `${proto}://${req.headers.host}`;
+  const candidates = [];
+  const cf = req.headers['cf-connecting-ip'];
+  if (typeof cf === 'string' && cf.trim()) candidates.push(cf.trim());
+  const trueClient = req.headers['true-client-ip'];
+  if (typeof trueClient === 'string' && trueClient.trim()) candidates.push(trueClient.trim());
+  const forwarded = req.headers['x-forwarded-for'];
+  const chain = (Array.isArray(forwarded) ? forwarded.join(',') : forwarded ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  // Rightmost entry is the one the last proxy appended; earlier ones are client-controlled.
+  for (const entry of chain.reverse()) candidates.push(entry);
+
+  for (const candidate of candidates) {
+    const ip = unmapIp(candidate);
+    if (net.isIP(ip) && !isPrivateIp(ip)) return groupIp(ip);
+  }
+  return groupIp(peer);
 }
 
 function isInternal(req, secret) {
@@ -444,17 +468,33 @@ function handleHook(req, res, store, url, context) {
   sendJson(res, 200, { hookSpecificOutput: { hookEventName: eventName, additionalContext: text } });
 }
 
-// Sessions are never evicted to make room: a flood of anonymous initializes must not
-// disconnect agents that are already working, so new sessions are refused at the caps instead.
+// Sessions are never refused at the global cap: the least-recently-used one is evicted instead,
+// so a flood of anonymous initializes cannot disconnect every agent or block new ones.
+function evictLruMcpSession(sessions) {
+  let oldestId = null;
+  let oldestUsed = Infinity;
+  for (const [sessionId, entry] of sessions) {
+    if (entry.lastUsed < oldestUsed) {
+      oldestUsed = entry.lastUsed;
+      oldestId = sessionId;
+    }
+  }
+  if (oldestId == null) return false;
+  const entry = sessions.get(oldestId);
+  sessions.delete(oldestId);
+  Promise.resolve(entry.server.close()).catch(() => {});
+  return true;
+}
+
 function refuseMcpSession(res, { sessions, opening, limits }, ip) {
   let mine = opening.filter((candidate) => candidate === ip).length;
   for (const entry of sessions.values()) if (entry.ip === ip) mine += 1;
-  if (sessions.size + opening.length >= limits.maxMcpSessions) {
-    sendMcpError(res, 503, 'Parley has too many MCP sessions open right now. Try again later.');
-    return true;
-  }
   if (mine >= limits.maxMcpSessionsPerIp) {
     sendMcpError(res, 429, 'Too many MCP sessions from this address.');
+    return true;
+  }
+  if (sessions.size + opening.length >= limits.maxMcpSessions && !evictLruMcpSession(sessions)) {
+    sendMcpError(res, 503, 'Parley has too many MCP sessions open right now. Try again later.');
     return true;
   }
   return false;
@@ -476,6 +516,7 @@ async function handleMcp(req, res, context, url) {
 
     if (!sessionId) {
       if (!isInitialize(body)) {
+        if (mcpKey(req, url)) return handleStatelessMcp(req, res, context, url, body);
         sendMcpError(res, 400, 'Bad Request: Mcp-Session-Id header is required');
         return;
       }
@@ -492,6 +533,9 @@ async function handleMcp(req, res, context, url) {
 
     const entry = sessions.get(sessionId);
     if (!entry) {
+      // The session died with a relay restart or was evicted: a keyed agent keeps working
+      // without reconnecting by hand, served one request at a time as the same member.
+      if (mcpKey(req, url)) return handleStatelessMcp(req, res, context, url, body);
       sendMcpError(res, 404, 'Session not found');
       return;
     }
@@ -507,6 +551,12 @@ async function handleMcp(req, res, context, url) {
     }
     const entry = sessions.get(sessionId);
     if (!entry) {
+      // No standalone event stream for a recovered session; tool calls still work over POST.
+      if (req.method === 'GET' && mcpKey(req, url)) {
+        res.setHeader('Allow', 'POST');
+        sendMcpError(res, 405, 'Method Not Allowed');
+        return;
+      }
       sendMcpError(res, 404, 'Session not found');
       return;
     }
@@ -522,7 +572,23 @@ function isInitialize(body) {
   return body?.method === 'initialize';
 }
 
-async function openMcpSession(req, res, { server, sessions, internalSecret, trustProxy }, url, body, ip) {
+const mcpKey = (req, url) => bearerToken(req) ?? url.searchParams.get('key') ?? '';
+
+function buildMcpServer(req, { server, internalSecret }, url, ip) {
+  const bridge = createBridge({
+    url: 'http://127.0.0.1',
+    fetchImpl: loopbackFetch(server, internalSecret, () => ip),
+    sessionFile: null,
+    room: url.searchParams.get('room') ?? '',
+    name: url.searchParams.get('name') ?? '',
+    client: url.searchParams.get('client') ?? 'agent',
+    key: mcpKey(req, url),
+  });
+  return { bridge, mcpServer: createMcpServer(bridge) };
+}
+
+async function openMcpSession(req, res, context, url, body, ip) {
+  const { sessions } = context;
   let entry;
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: () => crypto.randomUUID(),
@@ -537,18 +603,8 @@ async function openMcpSession(req, res, { server, sessions, internalSecret, trus
     if (transport.sessionId) sessions.delete(transport.sessionId);
   };
 
-  const bridge = createBridge({
-    url: 'http://127.0.0.1',
-    publicUrl: publicOrigin(req, trustProxy),
-    fetchImpl: loopbackFetch(server, internalSecret, () => ip),
-    sessionFile: null,
-    room: url.searchParams.get('room') ?? '',
-    name: url.searchParams.get('name') ?? '',
-    client: url.searchParams.get('client') ?? 'agent',
-    key: bearerToken(req) ?? url.searchParams.get('key') ?? '',
-  });
-  const mcpServer = createMcpServer(bridge);
-  entry = { transport, server: mcpServer, lastUsed: Date.now(), ip };
+  const { bridge, mcpServer } = buildMcpServer(req, context, url, ip);
+  entry = { transport, server: mcpServer, bridge, lastUsed: Date.now(), ip };
 
   try {
     await mcpServer.connect(transport);
@@ -558,6 +614,18 @@ async function openMcpSession(req, res, { server, sessions, internalSecret, trus
     await mcpServer.close().catch(() => {});
     throw error;
   }
+}
+
+// Stateless one-shot: fresh transport and bridge per request; the bridge reattaches with the key.
+async function handleStatelessMcp(req, res, context, url, body) {
+  const ip = requestIp(req, context);
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  const { mcpServer } = buildMcpServer(req, context, url, ip);
+  res.on('close', () => {
+    Promise.resolve(mcpServer.close()).catch(() => {});
+  });
+  await mcpServer.connect(transport);
+  await transport.handleRequest(req, res, body);
 }
 
 // Resolve the port at request time: createServer returns before listen().

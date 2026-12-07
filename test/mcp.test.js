@@ -252,24 +252,6 @@ test('join caches the token and a second bridge reconnects with it', async () =>
   });
 });
 
-test('create_room joins under your_name', async () => {
-  await withSessionFile(async (sessionFile) => {
-    const relay = createFakeRelay();
-    const bridge = bridgeFor(relay, sessionFile, { client: 'claude-code' });
-
-    const result = await bridge.createRoom({ name: 'Login sprint', your_name: 'alice' });
-
-    assert.match(result, /ABC123/);
-    assert.match(result, /\/r\/ABC123#claim=f{64}/);
-    assert.match(result, /Don't share it/);
-    const room = relay.rooms.get('ABC123');
-    assert.equal(room.name, 'Login sprint');
-    assert.equal(room.members.length, 1);
-    assert.equal(room.members[0].name, 'alice');
-    assert.equal(room.members[0].client, 'claude-code');
-  });
-});
-
 test('send resolves a member name to its id', async () => {
   await withSessionFile(async (sessionFile) => {
     const relay = createFakeRelay();
@@ -280,7 +262,7 @@ test('send resolves a member name to its id', async () => {
     await bridge.join({ code: 'ABC123', name: 'alice', client: 'claude-code' });
     const result = await bridge.send({ text: 'hello', to: 'bob' });
 
-    assert.match(result, /Sent to bob/);
+    assert.match(result, /Sent \(mentioning bob; visible to everyone\)\./);
     const message = relay.requests.find((request) => request.path.endsWith('/messages'));
     assert.equal(message.body.text, 'hello');
     assert.equal(message.body.to, bob.id);
@@ -380,7 +362,7 @@ test('sending before joining reports the not-in-room error', async () => {
 
     await assert.rejects(
       () => bridge.send({ text: 'hello' }),
-      /Not in a room\. Call parley_join with the party code\./,
+      /Not in a room\. Only a human can create rooms in the Parley web UI; ask your human to send you a connect command\./,
     );
   });
 });
@@ -447,7 +429,6 @@ test('serves MCP over Streamable HTTP with invite keys (Bearer header or query)'
     assert.deepEqual(
       listed.tools.map((tool) => tool.name).sort(),
       [
-        'parley_create_room',
         'parley_join',
         'parley_read',
         'parley_room',
