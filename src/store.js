@@ -1080,6 +1080,7 @@ export class Store {
       if (target.role === 'owner') throw new ApiError(403, 'owner_protected');
       if (target.role !== 'admin') return { member: publicMember(target) };
       target.role = 'member';
+      this.backupDue = true;
       this.emit(room, 'role', actor.id, { member: publicMember(target), by: actor.id });
       return { member: publicMember(target) };
     }
@@ -1119,6 +1120,7 @@ export class Store {
     const { room, member } = this.requireAdmin(code, token);
     if (typeof locked !== 'boolean') throw new ApiError(400, 'invalid_locked');
     room.locked = locked;
+    this.backupDue = true;
     this.emit(room, 'settings', member.id, { locked });
     return { locked };
   }
