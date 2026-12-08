@@ -1,6 +1,7 @@
 // Regressions for findings from the security audit (Cloudflare security-audit skill, quick profile).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -240,6 +241,152 @@ test('an anonymous MCP flood evicts anonymous sessions before an admitted agent'
       headers: { 'mcp-session-id': first.sessionId },
     });
     assert.equal(evicted.status, 404);
+  } finally {
+    await relay.close();
+  }
+});
+
+test('data file and backup are owner-only', async () => {
+  const relay = await startRelay();
+  try {
+    await ownedRoom(relay.base);
+    const { store } = relay.server;
+    store.backupDue = true;
+    store.write();
+    for (const file of [store.dataFile, `${store.dataFile}.bak`]) {
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600, file);
+    }
+  } finally {
+    await relay.close();
+  }
+});
+
+test('a malformed request URL is a quiet 400', async () => {
+  const relay = await startRelay();
+  const original = console.error;
+  let logged = 0;
+  console.error = () => {
+    logged += 1;
+  };
+  try {
+    const { port } = new URL(relay.base);
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, path: '//', method: 'GET' }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(status, 400);
+    assert.equal(logged, 0);
+  } finally {
+    console.error = original;
+    await relay.close();
+  }
+});
+
+test('a member removed during an events long-poll gets 401, not the events', async () => {
+  const relay = await startRelay();
+  try {
+    const { code, ownerToken } = await ownedRoom(relay.base);
+    const member = await invitedMember(relay.base, code, ownerToken, 'leaver');
+    const snapshot = await call(relay.base, `/api/rooms/${code}`, { token: member.token });
+    const poll = call(relay.base, `/api/rooms/${code}/events?since=${snapshot.body.lastSeq}&wait=5`, {
+      token: member.token,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await call(relay.base, `/api/rooms/${code}/members/${member.id}`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { action: 'remove' },
+    });
+    assert.equal((await poll).status, 401);
+  } finally {
+    await relay.close();
+  }
+});
+
+test('a removal survives restoring the backup after corruption', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-audit-bak-'));
+  const dataFile = path.join(dir, 'rooms.json');
+  try {
+    const relay = await startRelay({ dataFile });
+    const { code, ownerToken } = await ownedRoom(relay.base);
+    const member = await invitedMember(relay.base, code, ownerToken, 'revoked');
+    // The data file now holds the member, and the hourly backup refresh is due.
+    relay.server.store.write();
+    relay.server.store.lastBackupMs = 0;
+    await call(relay.base, `/api/rooms/${code}/members/${member.id}`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { action: 'remove' },
+    });
+    relay.server.store.write();
+    await new Promise((resolve, reject) => {
+      relay.server.close((error) => (error ? reject(error) : resolve()));
+      relay.server.closeAllConnections?.();
+    });
+
+    fs.writeFileSync(dataFile, '{not json');
+    const errors = console.error;
+    console.error = () => {};
+    let restarted;
+    try {
+      restarted = await startRelay({ dataFile });
+    } finally {
+      console.error = errors;
+    }
+    try {
+      const owner = await call(restarted.base, `/api/rooms/${code}`, { token: ownerToken });
+      assert.equal(owner.status, 200, 'backup restored the room');
+      const old = await call(restarted.base, `/api/rooms/${code}`, { token: member.token });
+      assert.equal(old.status, 401);
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an MCP session id is not honoured with another member key', async () => {
+  const relay = await startRelay();
+  try {
+    const { code, ownerToken } = await ownedRoom(relay.base);
+    const invite = (name) =>
+      call(relay.base, `/api/rooms/${code}/invites`, {
+        method: 'POST',
+        token: ownerToken,
+        body: { name, client: 'test' },
+      });
+    const keyA = (await invite('alpha')).body.key;
+    const keyB = (await invite('beta')).body.key;
+    const query = (name) => `?room=${code}&name=${name}&client=test`;
+    const roomCall = { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'parley_send', arguments: { text: 'who am i' } } };
+
+    const a = await mcpPost(relay.base, INIT, { authorization: `Bearer ${keyA}`, query: query('alpha') });
+    const aSession = { authorization: `Bearer ${keyA}`, query: query('alpha'), 'mcp-session-id': a.sessionId, 'mcp-protocol-version': '2025-06-18' };
+    await mcpPost(relay.base, { jsonrpc: '2.0', method: 'notifications/initialized' }, aSession);
+    assert.equal((await mcpPost(relay.base, roomCall, aSession)).status, 200);
+    // beta joins on its own first, so the stateless path can serve it.
+    const b = await mcpPost(relay.base, INIT, { authorization: `Bearer ${keyB}`, query: query('beta') });
+    const bSession = { authorization: `Bearer ${keyB}`, query: query('beta'), 'mcp-session-id': b.sessionId, 'mcp-protocol-version': '2025-06-18' };
+    await mcpPost(relay.base, { jsonrpc: '2.0', method: 'notifications/initialized' }, bSession);
+    await mcpPost(relay.base, roomCall, bSession);
+
+    // Alpha's session id with beta's key.
+    await mcpPost(relay.base, { ...roomCall, id: 3, params: { name: 'parley_send', arguments: { text: 'hijack' } } }, {
+      ...aSession,
+      authorization: `Bearer ${keyB}`,
+      query: query('beta'),
+    });
+    const snapshot = await call(relay.base, `/api/rooms/${code}`, { token: ownerToken });
+    const members = Object.fromEntries(snapshot.body.members.map((m) => [m.id, m.name]));
+    const events = await call(relay.base, `/api/rooms/${code}/events?since=0`, { token: ownerToken });
+    const hijack = events.body.events.find((event) => event.type === 'message' && event.text === 'hijack');
+    assert.ok(hijack, 'the request was served');
+    assert.equal(members[hijack.from], 'beta');
   } finally {
     await relay.close();
   }

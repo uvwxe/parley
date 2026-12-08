@@ -136,6 +136,13 @@ export function validateRepo(value) {
   return repo;
 }
 
+const DATA_FILE_MODE = 0o600;
+
+function copyPrivate(from, to) {
+  fs.copyFileSync(from, to);
+  fs.chmodSync(to, DATA_FILE_MODE);
+}
+
 const hashToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
 function hashMatches(storedHash, candidateHash) {
@@ -277,6 +284,7 @@ export class Store {
     this.eventBytes = new WeakMap();
     this.lastWriteMs = 0;
     this.lastBackupMs = 0;
+    this.backupDue = false;
     this.trimActive = false;
     this.load();
   }
@@ -303,9 +311,14 @@ export class Store {
     // Seed the gate from the loaded file so it is correct before the first write.
     this.persistedBytes = byteLength(raw);
 
+    // Room data holds chat and token hashes: owner-only, also for files written by older releases.
+    try {
+      fs.chmodSync(this.dataFile, DATA_FILE_MODE);
+    } catch {}
+
     // Keep a known-good copy so a later corruption can be recovered from.
     try {
-      fs.copyFileSync(this.dataFile, `${this.dataFile}.bak`);
+      copyPrivate(this.dataFile, `${this.dataFile}.bak`);
       this.lastBackupMs = Date.now();
     } catch (error) {
       console.error(`parley: cannot back up data file: ${error.message}`);
@@ -377,7 +390,7 @@ export class Store {
     const nowMs = Date.now();
     if (nowMs - this.lastBackupMs < BACKUP_REFRESH_MS) return;
     try {
-      fs.copyFileSync(this.dataFile, `${this.dataFile}.bak`);
+      copyPrivate(this.dataFile, `${this.dataFile}.bak`);
       this.lastBackupMs = nowMs;
     } catch (error) {
       if (error.code !== 'ENOENT') {
@@ -436,9 +449,21 @@ export class Store {
         : '{"rooms":[]}';
       this.refreshBackup();
       const tmp = `${this.dataFile}.tmp`;
-      fs.writeFileSync(tmp, json);
+      const fd = fs.openSync(tmp, 'w', DATA_FILE_MODE);
+      try {
+        fs.writeSync(fd, json);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
       fs.renameSync(tmp, this.dataFile);
       this.persistedBytes = byteLength(json);
+      // A revocation must not be undone by restoring an older .bak: back up the file just written.
+      if (this.backupDue) {
+        copyPrivate(this.dataFile, `${this.dataFile}.bak`);
+        this.backupDue = false;
+        this.lastBackupMs = Date.now();
+      }
     } catch (error) {
       console.error(`parley: cannot save rooms: ${error.message}`);
     } finally {
@@ -642,6 +667,7 @@ export class Store {
       hookSeq: room.seq,
     };
     if (!admitted && sourceTag) member.knockSource = sourceTag;
+    if (invite || claiming) this.backupDue = true;
     if (invite) room.invites.splice(room.invites.indexOf(invite), 1);
     if (claiming) {
       room.ownerKeyHash = null;
@@ -673,8 +699,9 @@ export class Store {
   auth(code, token, { allowPending = false } = {}) {
     // An unknown room answers like a bad token so room codes cannot be enumerated.
     const room = this.rooms.get(String(code || '').toUpperCase());
-    const hash = room && typeof token === 'string' && token ? hashToken(token) : '';
-    const member = hash
+    // Hash before the room check so an unknown room and a bad key cost the same time.
+    const hash = typeof token === 'string' && token ? hashToken(token) : '';
+    const member = room && hash
       ? room.members.find((candidate) => hashMatches(candidate.tokenHash, hash))
       : undefined;
     if (!member) throw new ApiError(401, 'unauthorized');
@@ -1071,6 +1098,7 @@ export class Store {
     if (target.role === 'owner') throw new ApiError(403, 'owner_protected');
     if (target.role === 'admin' && actor.role !== 'owner') throw new ApiError(403, 'forbidden');
     room.members.splice(room.members.indexOf(target), 1);
+    this.backupDue = true;
     this.emit(room, 'leave', actor.id, {
       member: publicMember(target),
       by: actor.id,

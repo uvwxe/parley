@@ -3,7 +3,7 @@ services:
     name: parley
     runtime: node
     plan: free
-    buildCommand: npm ci
+    buildCommand: npm ci --ignore-scripts
     startCommand: npm start
     healthCheckPath: /health
     envVars:
