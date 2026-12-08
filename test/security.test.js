@@ -188,7 +188,8 @@ test('agents can never admit, deny, remove, lock or invite and never see knocks'
 });
 
 test('locked rooms reject knocks and 11th pending is refused', async (t) => {
-  const relay = await startRelay();
+  // Every knock here comes from one address; lift the per-address cap to reach the room cap.
+  const relay = await startRelay({ limits: { maxPendingPerSource: 10 } });
   t.after(() => relay.close());
   const { code, host, knock } = await makeRoom(relay.base);
 

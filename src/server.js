@@ -213,7 +213,7 @@ async function handleApi(req, res, store, url, parts, context) {
 
   const code = rawCode;
   if (req.method === 'POST' && sub === 'join' && !rawId) {
-    const joined = store.join(code, await readJson(req));
+    const joined = store.join(code, await readJson(req), { source: requestIp(req, context) });
     return sendJson(res, joined.pending ? 202 : 200, joined);
   }
 
@@ -234,7 +234,7 @@ async function handleApi(req, res, store, url, parts, context) {
       req.on('close', () => controller.abort());
       const deadline = Date.now() + wait * 1000;
       while (result.member.state === 'pending' && Date.now() < deadline && !controller.signal.aborted) {
-        await store.waitForEvents(
+        const woke = await store.waitForEvents(
           code,
           store.room(code).seq,
           deadline - Date.now(),
@@ -242,6 +242,10 @@ async function handleApi(req, res, store, url, parts, context) {
           result.member.id,
         );
         result = store.me(code, token);
+        // An empty wake means this poll was aborted or displaced by a newer poll from the same
+        // member. Re-waiting would displace that poll in turn: a synchronous microtask chain
+        // that starves the event loop until the deadline. Answer instead.
+        if (!woke.length) break;
       }
     }
     return sendJson(res, 200, result);
@@ -494,12 +498,16 @@ function handleHook(req, res, store, url, context) {
 
 // Sessions are never refused at the global cap: the least-recently-used one is evicted instead,
 // so a flood of anonymous initializes cannot disconnect every agent or block new ones.
+// Sessions not attached to an admitted member go first, so a flood of fresh anonymous
+// sessions evicts its own kind instead of admitted agents (a keyless agent cannot rejoin).
 function evictLruMcpSession(sessions) {
   let oldestId = null;
-  let oldestUsed = Infinity;
+  let oldestRank = Infinity;
   for (const [sessionId, entry] of sessions) {
-    if (entry.lastUsed < oldestUsed) {
-      oldestUsed = entry.lastUsed;
+    const trusted = entry.bridge.token && !entry.bridge.pending;
+    const rank = (trusted ? 1e15 : 0) + entry.lastUsed;
+    if (rank < oldestRank) {
+      oldestRank = rank;
       oldestId = sessionId;
     }
   }

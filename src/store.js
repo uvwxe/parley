@@ -79,7 +79,9 @@ const SECRET_PATTERNS = [
   /\d{8,10}:[A-Za-z0-9_-]{35}/g,
   /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
 ];
-const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi;
+// The scheme is bounded and must not continue a longer word: an unbounded `[a-z0-9+.-]*`
+// backtracks quadratically over long letter runs (~70 ms for 8 KB) on the shared event loop.
+const URL_USERINFO = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,63}:\/\/)([^/\s@]+)@/gi;
 
 // Applied before anything is stored or broadcast.
 export function redact(value) {
@@ -262,6 +264,7 @@ export class Store {
       maxRoomEventBytes: 1024 * 1024,
       maxRoomTaskBytes: 1024 * 1024,
       maxPersistBytes: 50 * 1024 * 1024,
+      maxPendingPerSource: 3,
       ...limits,
     };
     this.rooms = new Map();
@@ -533,7 +536,8 @@ export class Store {
   // Admission: the party code alone only knocks. Admitted instantly: the ownerKey claimant
   // (becomes owner) and invite key holders (agent seats). Everyone else is pending until an
   // admin lets them in; with no owner yet, knocks wait for the claim.
-  join(code, { name, kind = 'agent', client = '', token } = {}) {
+  // `source` is the caller's grouped client IP, so one address cannot fill every pending slot.
+  join(code, { name, kind = 'agent', client = '', token } = {}, { source = '' } = {}) {
     const room = this.room(code);
     const memberName = typeof name === 'string' ? name.trim() : '';
     if (kind !== 'agent' && kind !== 'human') throw new ApiError(400, 'invalid_kind');
@@ -542,6 +546,8 @@ export class Store {
     const suppliedToken = typeof token === 'string' && token ? token : '';
     const hash = suppliedToken ? hashToken(suppliedToken) : '';
     const lower = memberName.toLowerCase();
+    // Only a short hash of the knocking address is kept, and only while the member is pending.
+    const sourceTag = source ? hashToken(`knock:${source}`).slice(0, 16) : '';
     const cutoff = Date.now() - PENDING_TTL_MS;
     room.members = room.members.filter(
       (member) => member.state !== 'pending' || Date.parse(member.joinedAt) > cutoff,
@@ -600,6 +606,12 @@ export class Store {
       if (room.locked) throw new ApiError(403, 'room_locked');
       const pending = room.members.filter((member) => member.state === 'pending').length;
       if (pending >= LIMITS.pending) throw new ApiError(429, 'too_many_pending');
+      if (sourceTag) {
+        const mine = room.members.filter(
+          (member) => member.state === 'pending' && member.knockSource === sourceTag,
+        ).length;
+        if (mine >= this.limits.maxPendingPerSource) throw new ApiError(429, 'too_many_pending');
+      }
     }
 
     // The owner gets a fresh token: the claim key travels through the creating agent's context.
@@ -623,6 +635,7 @@ export class Store {
       status: '',
       hookSeq: room.seq,
     };
+    if (!admitted && sourceTag) member.knockSource = sourceTag;
     if (invite) room.invites.splice(room.invites.indexOf(invite), 1);
     if (claiming) {
       room.ownerKeyHash = null;
@@ -1043,6 +1056,7 @@ export class Store {
       if (admittedCount(room) >= LIMITS.members) throw new ApiError(400, 'room_full');
       target.state = 'admitted';
       target.hookSeq = room.seq;
+      delete target.knockSource;
       this.emit(room, 'join', target.id, { member: publicMember(target) });
       return { member: publicMember(target) };
     }
@@ -1056,6 +1070,14 @@ export class Store {
       by: actor.id,
       adminOnly: target.state === 'pending',
     });
+    // Nobody else may release a claim, so a removed member's claimed tasks would stay stuck forever.
+    for (const task of room.tasks) {
+      if (task.owner !== target.id) continue;
+      if (task.status === 'claimed') task.status = 'open';
+      task.owner = null;
+      task.updatedAt = now();
+      this.emit(room, 'task', actor.id, { task: eventTask(task), action: 'release' });
+    }
     return { removed: true, member: publicMember(target) };
   }
 
