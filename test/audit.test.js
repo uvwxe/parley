@@ -171,8 +171,9 @@ test('URL credential redaction stays linear on long scheme-like runs', () => {
   const started = process.hrtime.bigint();
   redact('a'.repeat(8000));
   redact(`${'b'.repeat(4000)}://${'c'.repeat(3990)}`);
+  redact('eyJ'.repeat(2667));
   const ms = Number(process.hrtime.bigint() - started) / 1e6;
-  assert.ok(ms < 20, `redaction took ${ms} ms`);
+  assert.ok(ms < 15, `redaction took ${ms} ms`);
   assert.equal(redact('clone https://bob:hunter2@example.com/x'), 'clone https://[redacted secret]@example.com/x');
   assert.equal(redact('git+ssh://bob:pw@host/x'), 'git+ssh://[redacted secret]@host/x');
   assert.equal(redact('ssh://git@github.com/x'), 'ssh://git@github.com/x');

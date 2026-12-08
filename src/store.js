@@ -77,7 +77,8 @@ const SECRET_PATTERNS = [
   /xox[abprs]-[A-Za-z0-9-]{10,}/g,
   /AIza[0-9A-Za-z_-]{35}/g,
   /\d{8,10}:[A-Za-z0-9_-]{35}/g,
-  /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+  // The lookbehind keeps a run like `eyJeyJ…` from restarting the scan at every `eyJ` (quadratic).
+  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
 ];
 // The scheme is bounded and must not continue a longer word: an unbounded `[a-z0-9+.-]*`
 // backtracks quadratically over long letter runs (~70 ms for 8 KB) on the shared event loop.
@@ -268,6 +269,7 @@ export class Store {
       ...limits,
     };
     this.rooms = new Map();
+    this.knockKey = crypto.randomBytes(32);
     this.waiters = new Map();
     this.timer = null;
     this.lastSeenSavedAt = Date.now();
@@ -546,8 +548,12 @@ export class Store {
     const suppliedToken = typeof token === 'string' && token ? token : '';
     const hash = suppliedToken ? hashToken(suppliedToken) : '';
     const lower = memberName.toLowerCase();
-    // Only a short hash of the knocking address is kept, and only while the member is pending.
-    const sourceTag = source ? hashToken(`knock:${source}`).slice(0, 16) : '';
+    // Only a keyed hash of the knocking address is kept, and only while the member is pending. The key
+    // lives in memory, so a stored tag cannot be reversed by hashing every address; after a restart
+    // old knocks no longer count per address (the room-wide pending cap still applies).
+    const sourceTag = source
+      ? crypto.createHmac('sha256', this.knockKey).update(source).digest('hex').slice(0, 16)
+      : '';
     const cutoff = Date.now() - PENDING_TTL_MS;
     room.members = room.members.filter(
       (member) => member.state !== 'pending' || Date.parse(member.joinedAt) > cutoff,
@@ -1072,7 +1078,7 @@ export class Store {
     });
     // Nobody else may release a claim, so a removed member's claimed tasks would stay stuck forever.
     for (const task of room.tasks) {
-      if (task.owner !== target.id) continue;
+      if (task.owner !== target.id || task.status === 'done') continue;
       if (task.status === 'claimed') task.status = 'open';
       task.owner = null;
       task.updatedAt = now();
