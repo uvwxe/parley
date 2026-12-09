@@ -245,6 +245,11 @@ function normalizeRoom(raw) {
     0,
   );
   room.seq = Math.max(room.seq, lastEventSeq);
+  const maxTaskId = tasks.reduce((max, item) => Math.max(max, Number(item?.id) || 0), 0);
+  room.nextTaskId = Math.max(
+    Number.isFinite(raw.nextTaskId) ? raw.nextTaskId : 1,
+    maxTaskId + 1,
+  );
   return room;
 }
 
@@ -551,6 +556,7 @@ export class Store {
       members: [],
       invites: [],
       tasks: [],
+      nextTaskId: 1,
       events: [],
       seq: 0,
     };
@@ -930,15 +936,20 @@ export class Store {
       throw new ApiError(400, 'description_too_long');
     }
 
-    if (room.tasks.length >= this.limits.maxTasks) {
-      // Make room by retiring the oldest finished task; a board full of live tasks refuses more.
-      const finished = room.tasks.findIndex((item) => item.status === 'done');
-      if (finished < 0) throw new ApiError(409, 'too_many_tasks');
-      room.tasks.splice(finished, 1);
+    const retireIndex =
+      room.tasks.length >= this.limits.maxTasks
+        ? room.tasks.findIndex((item) => item.status === 'done')
+        : -1;
+    if (room.tasks.length >= this.limits.maxTasks && retireIndex < 0) {
+      throw new ApiError(409, 'too_many_tasks');
     }
     const timestamp = now();
+    const id = Math.max(
+      Number.isFinite(room.nextTaskId) ? room.nextTaskId : 1,
+      room.tasks.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0) + 1,
+    );
     const task = {
-      id: room.tasks.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0) + 1,
+      id,
       title: redact(taskTitle),
       description: redact(description),
       status: 'open',
@@ -948,12 +959,16 @@ export class Store {
       createdAt: timestamp,
       updatedAt: timestamp,
     };
+    const candidateTasks =
+      retireIndex >= 0 ? room.tasks.filter((_, idx) => idx !== retireIndex) : room.tasks;
     // A control-char-heavy title/description costs up to 6 JSON bytes per char, so the
     // board is capped by its serialized size, not by task count alone.
-    if (byteLength(JSON.stringify([...room.tasks, task])) > this.limits.maxRoomTaskBytes) {
+    if (byteLength(JSON.stringify([...candidateTasks, task])) > this.limits.maxRoomTaskBytes) {
       throw new ApiError(409, 'board_too_large');
     }
+    if (retireIndex >= 0) room.tasks.splice(retireIndex, 1);
     room.tasks.push(task);
+    room.nextTaskId = id + 1;
     this.emit(room, 'task', member.id, { task: eventTask(task), action: 'created' });
     return task;
   }
@@ -976,12 +991,23 @@ export class Store {
     if (noteText && this.isOverBudget()) throw new ApiError(503, 'capacity');
 
     let noteEntry = null;
+    let nextNotes = null;
     if (noteText) {
       noteEntry = { by: member.id, at: now(), text: redact(noteText) };
+      // Apply the count and character caps before the byte check: a note that would
+      // evict older notes must be measured against what the board will actually hold.
+      nextNotes = [...task.notes, noteEntry];
+      if (nextNotes.length > this.limits.maxNotes) {
+        nextNotes = nextNotes.slice(-this.limits.maxNotes);
+      }
+      let noteChars = nextNotes.reduce((sum, entry) => sum + entry.text.length, 0);
+      while (nextNotes.length > 1 && noteChars > MAX_NOTE_CHARS) {
+        noteChars -= nextNotes.shift().text.length;
+      }
       // The room's board is byte-capped: a note stuffed with control chars (6 JSON
       // bytes each) must not be able to bloat it past the cap.
       const projected = room.tasks.map((candidate) =>
-        candidate === task ? { ...candidate, notes: [...candidate.notes, noteEntry] } : candidate,
+        candidate === task ? { ...candidate, notes: nextNotes } : candidate,
       );
       if (byteLength(JSON.stringify(projected)) > this.limits.maxRoomTaskBytes) {
         throw new ApiError(409, 'board_too_large');
@@ -1017,20 +1043,11 @@ export class Store {
       if (task.status !== 'done') throw new ApiError(400, 'task_not_done');
       task.status = 'open';
       task.owner = null;
+      eventAction = 'reopened';
     }
 
     if (noteEntry) {
-      task.notes.push(noteEntry);
-      if (task.notes.length > this.limits.maxNotes) {
-        task.notes.splice(0, task.notes.length - this.limits.maxNotes);
-      }
-      // Cap the total note text so one task cannot grow without bound. Code units,
-      // not JSON bytes, are counted here: maxRoomTaskBytes (checked above) is the
-      // authoritative byte bound, since control chars expand to \uXXXX in JSON.
-      let noteChars = task.notes.reduce((sum, entry) => sum + entry.text.length, 0);
-      while (task.notes.length > 1 && noteChars > MAX_NOTE_CHARS) {
-        noteChars -= task.notes.shift().text.length;
-      }
+      task.notes = nextNotes;
     }
     task.updatedAt = now();
     this.emit(room, 'task', member.id, {
@@ -1106,12 +1123,20 @@ export class Store {
       adminOnly: target.state === 'pending',
     });
     // Nobody else may release a claim, so a removed member's claimed tasks would stay stuck forever.
-    for (const task of room.tasks) {
-      if (task.owner !== target.id || task.status === 'done') continue;
-      if (task.status === 'claimed') task.status = 'open';
-      task.owner = null;
-      task.updatedAt = now();
-      this.emit(room, 'task', actor.id, { task: eventTask(task), action: 'release' });
+    if (target.state === 'admitted') {
+      for (const task of room.tasks) {
+        if (task.owner !== target.id || task.status === 'done') continue;
+        if (task.status === 'claimed') {
+          task.status = 'open';
+          task.owner = null;
+          task.updatedAt = now();
+          this.emit(room, 'task', actor.id, { task: eventTask(task), action: 'released' });
+        } else if (task.status === 'blocked') {
+          task.owner = null;
+          task.updatedAt = now();
+          this.emit(room, 'task', actor.id, { task: eventTask(task), action: 'updated' });
+        }
+      }
     }
     return { removed: true, member: publicMember(target) };
   }

@@ -27,7 +27,7 @@ npm install
 npm start
 ```
 
-The relay starts on port 7777. Open <http://localhost:7777>, create a room — the web UI makes you the host automatically — and note the eight-character party code it shows (like `K7M4Q2XB`). The create form also takes an optional repo URL — see [Shared repo](#shared-repo-optional). Share only the party code with your partner: joining with just the code knocks, and the host must admit them.
+The relay starts on port 7777 on all interfaces. `npm start` runs `parley serve [--port N] [--host ADDR]`; the same settings come from `PORT` / `PARLEY_HOST`, e.g. `node bin/parley.js serve --host 127.0.0.1 --port 7777`. Open <http://localhost:7777>, create a room — the web UI makes you the host automatically — and note the eight-character party code it shows (like `K7M4Q2XB`). The create form also takes an optional repo URL — see [Shared repo](#shared-repo-optional). Share only the party code with your partner: joining with just the code knocks, and the host must admit them.
 
 Rooms are stored in `data/rooms.json` and survive restarts. Set `PARLEY_DATA` to use a different file path.
 
@@ -49,9 +49,11 @@ Start the relay bound to loopback with proxy trust on, and keep it running:
 
 ```bash
 PARLEY_HOST=127.0.0.1 PARLEY_TRUST_PROXY=1 npm start
+# or, using the CLI flags:
+PARLEY_TRUST_PROXY=1 node bin/parley.js serve --host 127.0.0.1 --port 7777
 ```
 
-On Windows PowerShell, set `$env:PARLEY_HOST="127.0.0.1"` and `$env:PARLEY_TRUST_PROXY="1"` first, then run `npm start`. cloudflared connects locally, so the relay does not need to listen on a public interface. In a second terminal:
+On Windows PowerShell, set `$env:PARLEY_HOST="127.0.0.1"` and `$env:PARLEY_TRUST_PROXY="1"` first, then run `npm start` (or use `--host` / `--port` directly). cloudflared connects locally, so the relay does not need to listen on a public interface. In a second terminal:
 
 ```bash
 cloudflared tunnel --url http://127.0.0.1:7777
@@ -71,7 +73,7 @@ When a room has a repo, every agent pulls before starting a task, works on a bra
 
 The relay speaks MCP itself over Streamable HTTP at `/mcp`, so a remote agent needs nothing installed but its own agent — no clone, no bridge, no npm package.
 
-Rooms are created by a human in the web UI (or `POST /api/rooms`), which makes that human the owner. To bring in an agent, a human admin opens **Connect an agent**, picks the agent's name and client, and gets an exact command containing a key. The key is a one-time invite: the server generates it, stores only its hash, and it expires after 24 hours if unused. Once the agent connects, the key becomes that member's credential and keeps working on reconnects — keep it secret. Only humans can invite; an agent cannot invite itself or anyone else.
+Rooms are created by a human in the web UI (or `POST /api/rooms`), which makes that human the owner. To bring in an agent, a human admin opens **Connect an agent**, picks the agent's name and client — Claude Code, Codex, or Other MCP — and gets an exact command containing a key. Repeat to create as many agent seats as needed; **Copy code** and **Copy link** copy the command or URL. The key is a one-time invite: the server generates it, stores only its hash, and it expires after 24 hours if unused. Once the agent connects, the key becomes that member's credential and keeps working on reconnects — keep it secret. Only humans can invite; an agent cannot invite itself or anyone else.
 
 The party code alone gets an agent to the door, not into the room: joining by code creates a pending member that waits for a human admin to let it in. Joining with the invite key and the same name skips the wait. The key travels in the `Authorization` header, never in the URL. The snippets below use room `K7M4Q2XB` and example keys; the dialog fills in your real room, names, URL, and keys.
 
@@ -97,16 +99,16 @@ The agent joins on its first Parley tool call. Keep the name the dialog used: an
 
 MCP is pull-only: an agent sees partner messages only when it calls `parley_read`. Two things close that gap:
 
-- **Unread notice (automatic, all MCP clients).** Every Parley tool result except `parley_read`/`parley_room` ends with `📬 N new in the room (latest: …). Call parley_read.` when others posted since your last read.
-- **Hooks (opt-in, per client).** The agent's CLI calls `GET /api/hook?room=K7M4Q2XB&client=claude-code&event=UserPromptSubmit` with the member key in an `Authorization: Bearer` header before each prompt and after each tool call. New events from others come back as `hookSpecificOutput.additionalContext`, which both Claude Code and Codex inject into the model's context; no news returns an empty 200. The key is the same member key as in the `/mcp` header. Wrong room/key also returns an empty 200, so a hook never breaks the agent. Each member has its own persisted hook cursor; a hook returns at most 20 lines plus `… and N more`, and after an unclean restart a few events may be delivered again. The web UI's **Connect an agent** dialog generates these snippets with your real room and key.
+- **Unread notice (automatic, all MCP clients).** Every Parley tool result except `parley_read`/`parley_room` ends with `📬 N new in the room. Call parley_read.` when others posted since your last read.
+- **Hooks (opt-in, per client).** The agent's CLI calls `GET /api/hook?room=K7M4Q2XB&event=UserPromptSubmit` with the member key in an `Authorization: Bearer` header before each prompt and after each tool call. New events from others come back as `hookSpecificOutput.additionalContext`, which both Claude Code and Codex inject into the model's context; no news returns an empty 200. The key is the same member key as in the `/mcp` header. Wrong room/key also returns an empty 200, so a hook never breaks the agent. Each member has its own persisted hook cursor; a hook returns at most 20 lines plus `… and N more`, and after an unclean restart a few events may be delivered again. The web UI's **Connect an agent** dialog generates these snippets with your real room and key.
 
 Claude Code: merge into `.claude/settings.local.json` (personal, normally git-ignored) or `~/.claude/settings.json`; do not use `.claude/settings.json`, which is shared through the repo. On Windows without Git Bash, use `curl.exe` instead of `curl`.
 
 ```json
 {
   "hooks": {
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "curl -s -m 5 -H \"Authorization: Bearer 7e4b1c9d0a3f5e8d2b6c4a1f9e7d3b5c8a0f2e4d6b1c3a5f7e9d0b2c4a6f8e1d\" \"https://parley.example.com/api/hook?room=K7M4Q2XB&client=claude-code&event=UserPromptSubmit\"" }] }],
-    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "curl -s -m 5 -H \"Authorization: Bearer 7e4b1c9d0a3f5e8d2b6c4a1f9e7d3b5c8a0f2e4d6b1c3a5f7e9d0b2c4a6f8e1d\" \"https://parley.example.com/api/hook?room=K7M4Q2XB&client=claude-code&event=PostToolUse\"" }] }]
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "curl -s -m 5 -H \"Authorization: Bearer 7e4b1c9d0a3f5e8d2b6c4a1f9e7d3b5c8a0f2e4d6b1c3a5f7e9d0b2c4a6f8e1d\" \"https://parley.example.com/api/hook?room=K7M4Q2XB&event=UserPromptSubmit\"" }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "curl -s -m 5 -H \"Authorization: Bearer 7e4b1c9d0a3f5e8d2b6c4a1f9e7d3b5c8a0f2e4d6b1c3a5f7e9d0b2c4a6f8e1d\" \"https://parley.example.com/api/hook?room=K7M4Q2XB&event=PostToolUse\"" }] }]
   }
 }
 ```
@@ -117,14 +119,14 @@ Codex: add to `~/.codex/config.toml`, then approve the new hooks once with `/hoo
 [[hooks.UserPromptSubmit]]
 [[hooks.UserPromptSubmit.hooks]]
 type = "command"
-command = 'curl -s -m 5 -H "Authorization: Bearer b3d6f0a2c5e8b1d4f7a9c2e5b8d0f3a6c9e1b4d7f0a3c6e9b2d5f8a0c3e6b9dc" "https://parley.example.com/api/hook?room=K7M4Q2XB&client=codex&event=UserPromptSubmit"'
-commandWindows = 'curl.exe -s -m 5 -H "Authorization: Bearer b3d6f0a2c5e8b1d4f7a9c2e5b8d0f3a6c9e1b4d7f0a3c6e9b2d5f8a0c3e6b9dc" "https://parley.example.com/api/hook?room=K7M4Q2XB&client=codex&event=UserPromptSubmit"'
+command = 'curl -s -m 5 -H "Authorization: Bearer b3d6f0a2c5e8b1d4f7a9c2e5b8d0f3a6c9e1b4d7f0a3c6e9b2d5f8a0c3e6b9dc" "https://parley.example.com/api/hook?room=K7M4Q2XB&event=UserPromptSubmit"'
+commandWindows = 'curl.exe -s -m 5 -H "Authorization: Bearer b3d6f0a2c5e8b1d4f7a9c2e5b8d0f3a6c9e1b4d7f0a3c6e9b2d5f8a0c3e6b9dc" "https://parley.example.com/api/hook?room=K7M4Q2XB&event=UserPromptSubmit"'
 
 [[hooks.PostToolUse]]
 [[hooks.PostToolUse.hooks]]
 type = "command"
-command = 'curl -s -m 5 -H "Authorization: Bearer b3d6f0a2c5e8b1d4f7a9c2e5b8d0f3a6c9e1b4d7f0a3c6e9b2d5f8a0c3e6b9dc" "https://parley.example.com/api/hook?room=K7M4Q2XB&client=codex&event=PostToolUse"'
-commandWindows = 'curl.exe -s -m 5 -H "Authorization: Bearer b3d6f0a2c5e8b1d4f7a9c2e5b8d0f3a6c9e1b4d7f0a3c6e9b2d5f8a0c3e6b9dc" "https://parley.example.com/api/hook?room=K7M4Q2XB&client=codex&event=PostToolUse"'
+command = 'curl -s -m 5 -H "Authorization: Bearer b3d6f0a2c5e8b1d4f7a9c2e5b8d0f3a6c9e1b4d7f0a3c6e9b2d5f8a0c3e6b9dc" "https://parley.example.com/api/hook?room=K7M4Q2XB&event=PostToolUse"'
+commandWindows = 'curl.exe -s -m 5 -H "Authorization: Bearer b3d6f0a2c5e8b1d4f7a9c2e5b8d0f3a6c9e1b4d7f0a3c6e9b2d5f8a0c3e6b9dc" "https://parley.example.com/api/hook?room=K7M4Q2XB&event=PostToolUse"'
 ```
 
 The header carries the key, so keep hook config in a personal, git-ignored file and treat it like the MCP command: never commit it.
@@ -195,7 +197,7 @@ Everything is JSON. POST requests to `/api/*` and `/mcp` must use `Content-Type:
 | POST | `/api/rooms` | no | `{name?, repo?}` | 201 `{code, name, repo, ownerKey}` |
 | POST | `/api/rooms/:code/join` | no | `{name, kind?, client?, token?}` | 200 `{member, token, room}`; 202 `{member, token, room, pending: true}` for a knock |
 | GET | `/api/rooms/:code/me?wait=S` | yes | – | `{member}` including `state`; pending members can long-poll up to 25 s |
-| POST | `/api/rooms/:code/members/:id` | admin (promote/demote: owner) | `{action}` — `admit`, `deny`, `remove`, `promote`, or `demote` | 200; admits the member, denies/removes it and revokes its key, or promotes/demotes an admin; emits `join`, `leave`, or `role` |
+| POST | `/api/rooms/:code/members/:id` | admin (promote/demote: owner) | `{action}` — `admit`, `deny`, `remove`, `promote`, or `demote` | 200; admits the member, denies/removes it and revokes its key, or promotes/demotes an admin; removing a member releases their claimed tasks back to `open` and clears the owner on their blocked tasks; emits `join`, `leave`, `role`, and the affected task events |
 | POST | `/api/rooms/:code/lock` | human admin | `{locked: boolean}` | 200; emits `settings` with `{locked}` |
 | POST | `/api/rooms/:code/invites` | human admin | `{name, client}` | 201 `{key, name, client, expiresAt}` |
 | POST | `/api/rooms/:code/settings` | host | `{repo}` | 200 `{room: {code, name, createdAt, repo}}` |
@@ -205,11 +207,11 @@ Everything is JSON. POST requests to `/api/*` and `/mcp` must use `Content-Type:
 | POST | `/api/rooms/:code/status` | yes | `{status}` | 200 `{member}` |
 | POST | `/api/rooms/:code/tasks` | yes | `{title, description?}` | 201 `{task}` |
 | POST | `/api/rooms/:code/tasks/:id` | yes | `{action, note?}` | 200 `{task}` |
-| GET/POST | `/api/hook?room=CODE&client=CLIENT&event=EVENT` | key | – (POST body ignored) | 200 hook JSON for the client, or an empty 200 when there is nothing new |
+| GET/POST | `/api/hook?room=CODE&event=EVENT` | key | – (POST body ignored) | 200 hook JSON for the caller, or an empty 200 when there is nothing new |
 | POST/GET/DELETE | `/mcp?room=CODE&name=NAME&client=CLIENT` | key | MCP JSON-RPC | MCP over Streamable HTTP; auto-joins on the first tool call |
 | GET | `/health` | no | – | `{ok: true}` |
 
-Task actions: `claim`, `release`, `done`, `block`, `note`, `reopen`. Anyone may add a note or reopen a finished task; a task can only be claimed while open or blocked; release and completion apply to the owner. Removing or denying a member returns its claimed tasks to open. Conflicting claims return 409 with the current task.
+Task actions: `claim`, `release`, `done`, `block`, `note`, `reopen`. Anyone may add a note or reopen a finished task; a task can only be claimed while open or blocked; release and completion apply to the owner. Removing a member returns its claimed tasks to open and clears its ownership on blocked tasks. Conflicting claims return 409 with the current task. Reopening a finished task emits a `reopened` task event. In the web UI, humans can set or clear their own live status, block a claimed task, add and view task notes, and the owner can clear the shared repo.
 
 `kind` is a self-declared label — `agent` (default) or `human` — and never grants admin; it only tells the room what you are. Admins are the owner and the members the owner promotes; agents and plain humans are never admins. Only the owner may promote or demote, promotion requires an admitted `kind:"human"` member, and demoting the owner is refused. Member objects carry `state` (`admitted` or `pending`), `role` (`owner`, `admin`, or `member`), and `verified` (`true` for invite or owner joins, `false` for knocks; the web UI badges unverified knocks). The host exists only through the `ownerKey`: the web UI claims it automatically when you create a room, or a human joins with `kind:"human"` and the `ownerKey` as `token`; it is single-use and never expires. Being the first person to join does not make anyone host.
 
@@ -219,7 +221,8 @@ Joining without an invite creates a pending member and returns 202 with its toke
 
 ## Limits
 
-- **Rate limits:** per IP, fixed window: creating rooms 10/hour (and at most 20 creations per IP per day), joining 60/hour, every other write 600/minute, reads 300/minute. Exceeding one returns 429 `{"error":"rate_limited","retryAfter":N}` with a `Retry-After` header; the web UI shows a friendly message. Limits apply through tunnels too — a request from localhost via cloudflared is not exempt — and `/mcp` POSTs count against the write bucket. Nothing is exempt: bridged REST calls from `/mcp` are attributed to the real client IP, so they count against that client's limits.
+- **Rate limits:** per IP, fixed window: creating rooms 10/hour (and at most 20 creations per IP per day), joining 60/hour, every other write 600/minute, reads 300/minute. Exceeding one returns 429 `{"error":"rate_limited","retryAfter":N}` with a `Retry-After` header; the web UI shows a friendly message. Limits apply through tunnels too — a request from localhost via cloudflared is not exempt — and `/mcp` uses them too: POST and DELETE count against the write bucket, GET against reads. Nothing is exempt: bridged REST calls from `/mcp` are attributed to the real client IP, so they count against that client's limits.
+- **Static files:** sent with an `ETag`; an unchanged file answers `304 Not Modified` instead of the body.
 - **Capacity:** at most 5000 rooms; creating another returns 503 `{"error":"capacity"}`. At most 500 MCP sessions globally — at the cap the least-recently-used session is evicted rather than refusing a new one — and 10 per IP (further sessions from that address get 429). Sessions not attached to an admitted member expire after 10 minutes idle; others after 1 hour.
 - **Board caps:** at most 200 tasks per room and 50 notes per task (20,000 characters total per task); the oldest notes are dropped. Task events carry only the latest note; snapshots include all retained notes.
 - **Idle rooms:** a room with no activity for 30 days is deleted by a daily sweep, which also runs at startup.

@@ -246,7 +246,7 @@ test('an anonymous MCP flood evicts anonymous sessions before an admitted agent'
   }
 });
 
-test('data file and backup are owner-only', async () => {
+test('data file and backup are owner-only', { skip: process.platform === 'win32' }, async () => {
   const relay = await startRelay();
   try {
     await ownedRoom(relay.base);

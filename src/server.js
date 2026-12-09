@@ -25,6 +25,7 @@ const DEFAULT_LIMITS = {
   writesPerMinute: 600,
   readsPerMinute: 300,
   maxRooms: 5000,
+  maxRateEntries: 100_000,
   maxMcpSessions: 500,
   maxMcpSessionsPerIp: 10,
   mcpIdleMs: MCP_IDLE_MS,
@@ -89,6 +90,7 @@ export function createServer({ dataFile, limits = {}, trustProxy } = {}) {
     limits: config,
     trustProxy: resolveTrustProxy(trustProxy),
     rate,
+    lastRateSweep: 0,
     internalSecret: crypto.randomBytes(24).toString('hex'),
   };
   const expired = store.sweepInactive();
@@ -100,6 +102,7 @@ export function createServer({ dataFile, limits = {}, trustProxy } = {}) {
   });
   context.server = server;
   server.store = store;
+  server.rate = rate;
   server.limits = config;
 
   const sweep = setInterval(() => {
@@ -260,15 +263,28 @@ async function handleApi(req, res, store, url, parts, context) {
     if (req.method !== 'GET') throw new ApiError(404, 'not_found');
     const { room, member } = store.auth(code, token);
     const since = Number.parseInt(url.searchParams.get('since') ?? '0', 10);
+    const sinceSeq = Number.isFinite(since) ? since : 0;
+    const waitMs = waitSeconds(url) * 1000;
     const controller = new AbortController();
     req.on('close', () => controller.abort());
-    const sinceSeq = Number.isFinite(since) ? since : 0;
-    await store.waitForEvents(code, sinceSeq, waitSeconds(url) * 1000, controller.signal, member.id);
-    // A member removed (or denied) during the wait gets nothing from it.
-    store.auth(code, token);
-    const events = store.visibleEvents(member, room.events.filter((event) => event.seq > sinceSeq));
-    if (url.searchParams.get('ack') === '1' && events.length) {
-      store.markRead(member, events[events.length - 1].seq);
+    const visible = () => store.visibleEvents(member, room.events.filter((event) => event.seq > sinceSeq));
+    let events = visible();
+    if (!events.length && waitMs > 0) {
+      const deadline = Date.now() + waitMs;
+      // Invisible events (stranger knocks, denials) advance room.seq but wake nobody: resume the
+      // wait from the latest seq so the poll neither returns empty nor spins on its own wakeup.
+      let waitSince = Math.max(sinceSeq, room.seq);
+      while (!events.length && Date.now() < deadline && !controller.signal.aborted) {
+        await store.waitForEvents(code, waitSince, deadline - Date.now(), controller.signal, member.id);
+        // A member removed (or denied) during the wait gets nothing from it.
+        store.auth(code, token);
+        events = visible();
+        waitSince = room.seq;
+      }
+    }
+    if (url.searchParams.get('ack') === '1' && room.seq > sinceSeq) {
+      // Ack the room cursor, not just the last visible event, so invisible events are skipped too.
+      store.markRead(member, room.seq);
     }
     return sendJson(res, 200, { events, lastSeq: room.seq });
   }
@@ -433,6 +449,20 @@ function enforceRate(req, res, context, bucket) {
   const key = `${bucket}:${ip}`;
   let entry = rate.get(key);
   if (!entry || entry.resetAt <= nowMs) {
+    if (!rate.has(key) && rate.size >= limits.maxRateEntries) {
+      // Sweep expired entries at most once per 10 s so a full map under flood stays O(1).
+      if (nowMs - context.lastRateSweep >= 10_000) {
+        context.lastRateSweep = nowMs;
+        for (const [candidate, candidateEntry] of rate) {
+          if (candidateEntry.resetAt <= nowMs) rate.delete(candidate);
+        }
+      }
+      while (rate.size >= limits.maxRateEntries) {
+        const oldest = rate.keys().next().value;
+        if (oldest === undefined) break;
+        rate.delete(oldest);
+      }
+    }
     entry = { count: 0, resetAt: nowMs + spec.windowMs };
     rate.set(key, entry);
   }
@@ -584,6 +614,7 @@ async function handleMcp(req, res, context, url) {
   }
 
   if (req.method === 'GET' || req.method === 'DELETE') {
+    enforceRate(req, res, context, req.method === 'GET' ? 'read' : 'write');
     if (!sessionId) {
       sendMcpError(res, 400, 'Bad Request: Mcp-Session-Id header is required');
       return;
@@ -776,14 +807,32 @@ function serveStatic(req, res, pathname) {
   }
 
   const type = path.extname(file).toLowerCase();
+  const etag = '"' + crypto.createHash('sha256').update(content).digest('hex').slice(0, 16) + '"';
+  if (isNotModified(req.headers['if-none-match'], etag)) {
+    const headers = { 'Cache-Control': 'no-cache', ETag: etag };
+    if (type === '.html') headers['Content-Security-Policy'] = CSP;
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
   const headers = {
     'Content-Type': CONTENT_TYPES[type] || 'application/octet-stream',
     'Content-Length': content.length,
     'Cache-Control': 'no-cache',
+    ETag: etag,
   };
   if (type === '.html') headers['Content-Security-Policy'] = CSP;
   res.writeHead(200, headers);
   res.end(req.method === 'HEAD' ? undefined : content);
+}
+
+// If-None-Match lists weak or strong validators; our ETags are strong and unchanged by W/.
+function isNotModified(header, etag) {
+  if (typeof header !== 'string') return false;
+  return header.split(',').some((candidate) => {
+    const value = candidate.trim().replace(/^W\//, '');
+    return value === '*' || value === etag;
+  });
 }
 
 function setSecurityHeaders(res) {

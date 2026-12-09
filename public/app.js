@@ -20,14 +20,17 @@ const joinError = document.getElementById("join-error");
 const landingNotice = document.getElementById("landing-notice");
 const roomNameEl = document.getElementById("room-name");
 const roomCodeEl = document.getElementById("room-code");
+const roomHome = document.getElementById("room-home");
 const repoLink = document.getElementById("repo-link");
 const repoText = document.getElementById("repo-text");
 const repoEdit = document.getElementById("repo-edit");
 const repoForm = document.getElementById("repo-form");
 const repoInput = document.getElementById("repo-input");
+const repoClear = document.getElementById("repo-clear");
 const repoCancel = document.getElementById("repo-cancel");
 const repoError = document.getElementById("repo-error");
 const copyCodeButton = document.getElementById("copy-code");
+const copyLinkButton = document.getElementById("copy-link");
 const connectionEl = document.getElementById("connection");
 const connectionText = document.getElementById("connection-text");
 const connectButton = document.getElementById("connect-open");
@@ -37,6 +40,9 @@ const knocksList = document.getElementById("knocks-list");
 const knocksCount = document.getElementById("knocks-count");
 const membersList = document.getElementById("members-list");
 const membersCount = document.getElementById("members-count");
+const statusForm = document.getElementById("status-form");
+const statusInput = document.getElementById("status-input");
+const statusClear = document.getElementById("status-clear");
 const feedEl = document.getElementById("feed");
 const composer = document.getElementById("composer");
 const messageEl = document.getElementById("message");
@@ -54,19 +60,43 @@ const connectClose = document.getElementById("connect-close");
 const connectError = document.getElementById("connect-error");
 const dialogCode = document.getElementById("dialog-code");
 const dialogCopyCode = document.getElementById("dialog-copy-code");
+const dialogCopyLink = document.getElementById("dialog-copy-link");
+const connectAdminSection = document.getElementById("connect-admin-section");
+const connectNonadminNote = document.getElementById("connect-nonadmin-note");
+const seatForm = document.getElementById("seat-form");
+const seatName = document.getElementById("seat-name");
+const seatSubmit = document.getElementById("seat-submit");
+const seatHint = document.getElementById("seat-hint");
+const seatError = document.getElementById("seat-error");
+const seatClientButtons = [...document.querySelectorAll(".seat-client")];
+const snippetClaudeSection = document.getElementById("snippet-claude-section");
+const snippetCodexSection = document.getElementById("snippet-codex-section");
+const snippetAgentSection = document.getElementById("snippet-agent-section");
 const snippetClaude = document.getElementById("snippet-claude");
 const snippetCodexToml = document.getElementById("snippet-codex-toml");
 const snippetClaudeHooks = document.getElementById("snippet-claude-hooks");
 const snippetCodexHooks = document.getElementById("snippet-codex-hooks");
+const snippetAgentUrl = document.getElementById("snippet-agent-url");
+const snippetAgentHeader = document.getElementById("snippet-agent-header");
+const snippetAgentHook = document.getElementById("snippet-agent-hook");
 const copyClaudeButton = document.getElementById("copy-claude");
 const copyCodexTomlButton = document.getElementById("copy-codex-toml");
 const copyClaudeHooksButton = document.getElementById("copy-claude-hooks");
 const copyCodexHooksButton = document.getElementById("copy-codex-hooks");
+const copyAgentUrlButton = document.getElementById("copy-agent-url");
+const copyAgentHeaderButton = document.getElementById("copy-agent-header");
+const copyAgentHookButton = document.getElementById("copy-agent-hook");
+const dialogTell = document.getElementById("dialog-tell");
 const dialogTellText = document.getElementById("dialog-tell-text");
 const copyTellButton = document.getElementById("copy-tell");
 const toastEl = document.getElementById("toast");
 
 const AGENT_INSTRUCTION = "Join the parley room and coordinate with my partner.";
+const SEAT_CLIENTS = {
+  "claude-code": { suffix: "claude", label: "Claude Code" },
+  codex: { suffix: "codex", label: "Codex" },
+  agent: { suffix: "agent", label: "Other MCP" },
+};
 
 const state = {
   session: 0,
@@ -86,15 +116,21 @@ const state = {
   tasks: new Map(),
   log: [],
   lastSeq: 0,
+  unread: 0,
   controller: null,
   snapshotTimer: null,
   snapshotBusy: false,
   pending: null,
+  expandedTasks: new Set(),
+  notingTaskId: null,
+  noteDrafts: new Map(),
 };
 
 const copyTimers = new WeakMap();
 let toastTimer = null;
-let connectKeys = null;
+let connectSeat = null;
+let seatClient = "claude-code";
+let seatNameTouched = false;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -260,6 +296,15 @@ function errorMessage(error, fallback) {
     invalid_status: "That status is not valid.",
     status_too_long: "That status is too long.",
     invalid_repo: "Repo must start with https:// or git@.",
+    repo_has_credentials: "That repo URL contains credentials. Remove the token from the URL.",
+    board_too_large: "The task board is full. Finish or clear some tasks first.",
+    too_many_tasks: "The task board is full. Finish or clear some tasks first.",
+    too_many_invites: "Too many unused agent seats. Use one, or wait for one to expire.",
+    name_reserved: "That name is reserved. Pick another name.",
+    invite_name_mismatch: "That invite key belongs to a different seat name.",
+    bad_token: "That key is invalid or has expired. Join again.",
+    unknown_member: "That member is no longer in the room.",
+    forbidden: "Only the host can do that.",
     capacity: "Server is full right now.",
     payload_too_large: "That is too large to send.",
     invalid_json: "The relay did not understand that request.",
@@ -323,6 +368,17 @@ function isAdmin() {
 function isOwner() {
   const me = state.me;
   return Boolean(me && me.state === "admitted" && me.role === "owner");
+}
+
+function baseTitle() {
+  if (state.room && state.room.name) return `${state.room.name} — Parley`;
+  if (state.code) return `${state.code} — Parley`;
+  return "Parley";
+}
+
+function renderTitle() {
+  const base = baseTitle();
+  document.title = state.unread > 0 ? `(${state.unread}) ${base}` : base;
 }
 
 function isPendingMember(member) {
@@ -457,6 +513,34 @@ function agentName(suffix) {
   return `${slug || "agent"}${tail}`;
 }
 
+function seatNameTaken(name) {
+  const lower = String(name || "").trim().toLowerCase();
+  if (!lower) return true;
+  for (const member of state.members.values()) {
+    if (String(member.name || "").trim().toLowerCase() === lower) return true;
+  }
+  for (const member of state.knocks.values()) {
+    if (String(member.name || "").trim().toLowerCase() === lower) return true;
+  }
+  return false;
+}
+
+function nextSeatName(client) {
+  const base = agentName((SEAT_CLIENTS[client] || SEAT_CLIENTS["claude-code"]).suffix);
+  if (!seatNameTaken(base)) return base;
+  let index = 2;
+  for (;;) {
+    const tail = `-${index}`;
+    const candidate = `${base.slice(0, 40 - tail.length)}${tail}`;
+    if (!seatNameTaken(candidate)) return candidate;
+    index += 1;
+  }
+}
+
+function roomLink() {
+  return `${location.origin}/r/${state.code || ""}`;
+}
+
 function connectUrl(name, client) {
   const query = new URLSearchParams({
     room: state.code || "",
@@ -467,9 +551,10 @@ function connectUrl(name, client) {
 }
 
 // Hooks inject partner messages into the agent's context. The key travels in the Authorization header, never the URL.
+// -m 5 keeps a hook from hanging when the relay is unreachable.
 function hookCommand(key, event, curl = "curl") {
   const query = new URLSearchParams({ room: state.code || "", event });
-  return `${curl} -s -H "Authorization: Bearer ${key}" "${location.origin}/api/hook?${query.toString()}"`;
+  return `${curl} -s -m 5 -H "Authorization: Bearer ${key}" "${location.origin}/api/hook?${query.toString()}"`;
 }
 
 function claudeHooksConfig(key) {
@@ -489,11 +574,14 @@ function codexHooksConfig(key) {
     .join("\n\n");
 }
 
-function setSetupSnippets(text) {
-  snippetClaude.textContent = text;
-  snippetCodexToml.textContent = text;
-  snippetClaudeHooks.textContent = text;
-  snippetCodexHooks.textContent = text;
+function clearSetupSnippets() {
+  snippetClaude.textContent = "";
+  snippetCodexToml.textContent = "";
+  snippetClaudeHooks.textContent = "";
+  snippetCodexHooks.textContent = "";
+  snippetAgentUrl.textContent = "";
+  snippetAgentHeader.textContent = "";
+  snippetAgentHook.textContent = "";
 }
 
 function renderConnectCode() {
@@ -502,78 +590,111 @@ function renderConnectCode() {
   dialogCode.textContent = code;
 }
 
-function updateSetup() {
-  renderConnectCode();
-  dialogTellText.textContent = `Then tell your agent: "${AGENT_INSTRUCTION}"`;
-  if (!connectKeys) return;
-
-  const key = connectKeys.claude.key;
-  const codexKey = connectKeys.codex.key;
-  const claudeUrl = connectUrl(connectKeys.claude.name, "claude-code");
-  const codexUrl = connectUrl(connectKeys.codex.name, "codex");
-
-  snippetClaude.textContent =
-    `claude mcp add --transport http parley "${claudeUrl}" --header "Authorization: Bearer ${key}"`;
-  snippetCodexToml.textContent =
-    `[mcp_servers.parley]\nurl = "${codexUrl}"\nhttp_headers = { Authorization = "Bearer ${codexKey}" }`;
-  snippetClaudeHooks.textContent = claudeHooksConfig(key);
-  snippetCodexHooks.textContent = codexHooksConfig(codexKey);
+function renderSeatClients() {
+  for (const button of seatClientButtons) {
+    const active = button.dataset.client === seatClient;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", active ? "true" : "false");
+  }
 }
 
-async function openConnectDialog() {
-  connectKeys = null;
-  setFormError(connectError, "");
-  renderConnectCode();
-  setSetupSnippets("Requesting agent seats…");
-  if (!connectDialog.open) connectDialog.showModal();
+function renderSeatAccess() {
+  const admin = isAdmin();
+  connectAdminSection.hidden = !admin;
+  connectNonadminNote.hidden = admin;
+}
 
-  if (!isAdmin()) {
-    setSetupSnippets("");
-    setFormError(connectError, "Only the host or an admin can create agent seats");
+function updateSetup() {
+  renderConnectCode();
+  const seat = connectSeat;
+  const client = seat ? seat.client : null;
+  snippetClaudeSection.hidden = !seat || client !== "claude-code";
+  snippetCodexSection.hidden = !seat || client !== "codex";
+  snippetAgentSection.hidden = !seat || client !== "agent";
+  dialogTell.hidden = !seat;
+  dialogTellText.textContent = seat ? `Then tell your agent: "${AGENT_INSTRUCTION}"` : "";
+  if (!seat) {
+    clearSetupSnippets();
     return;
   }
 
+  const url = connectUrl(seat.name, client);
+  if (client === "claude-code") {
+    snippetClaude.textContent =
+      `claude mcp add --transport http parley "${url}" --header "Authorization: Bearer ${seat.key}"`;
+    snippetClaudeHooks.textContent = claudeHooksConfig(seat.key);
+  } else if (client === "codex") {
+    snippetCodexToml.textContent =
+      `[mcp_servers.parley]\nurl = "${url}"\nhttp_headers = { Authorization = "Bearer ${seat.key}" }`;
+    snippetCodexHooks.textContent = codexHooksConfig(seat.key);
+  } else {
+    snippetAgentUrl.textContent = url;
+    snippetAgentHeader.textContent = `Authorization: Bearer ${seat.key}`;
+    snippetAgentHook.textContent = hookCommand(seat.key, "UserPromptSubmit");
+  }
+}
+
+async function generateSeatKey() {
+  if (!state.active || !isAdmin()) return;
+  const name = seatName.value.trim();
+  if (!name) {
+    setFormError(seatError, "Add a name for the agent seat.");
+    seatName.focus();
+    return;
+  }
+
+  setFormError(seatError, "");
   const code = state.code;
   const session = state.session;
-  const claudeName = agentName("claude");
-  const codexName = agentName("codex");
+  const restore = withBusy(seatSubmit, "Generating…");
   try {
-    const [claudeInvite, codexInvite] = await Promise.all([
-      roomRequest("/invites", {
-        method: "POST",
-        body: { name: claudeName, client: "claude-code" },
-      }),
-      roomRequest("/invites", {
-        method: "POST",
-        body: { name: codexName, client: "codex" },
-      }),
-    ]);
+    const invite = await roomRequest("/invites", {
+      method: "POST",
+      body: { name, client: seatClient },
+    });
     if (!state.active || state.session !== session || state.code !== code || !connectDialog.open) return;
-    if (
-      !claudeInvite ||
-      !codexInvite ||
-      typeof claudeInvite.key !== "string" ||
-      typeof codexInvite.key !== "string"
-    ) {
-      throw new Error("The relay returned invalid invite keys.");
+    if (!invite || typeof invite.key !== "string" || !invite.key) {
+      throw new Error("The relay returned an invalid invite key.");
     }
-    connectKeys = {
-      claude: { key: claudeInvite.key, name: claudeInvite.name || claudeName },
-      codex: { key: codexInvite.key, name: codexInvite.name || codexName },
+    connectSeat = {
+      key: invite.key,
+      name: invite.name || name,
+      client: invite.client || seatClient,
     };
-    setFormError(connectError, "");
     updateSetup();
+    seatHint.textContent = `Seat key ready for ${connectSeat.name}. It is shown once — copy the snippet now.`;
   } catch (error) {
     if (!state.active || state.session !== session || error.name === "AbortError" || !connectDialog.open) return;
-    connectKeys = null;
-    setSetupSnippets("");
+    connectSeat = null;
+    updateSetup();
     setFormError(
-      connectError,
+      seatError,
       error.status === 403
-        ? "Only the host or an admin can create agent seats"
-        : errorMessage(error, "Could not create agent seats. Try again."),
+        ? "Only the host or an admin can create agent seats."
+        : errorMessage(error, "Could not create the seat key. Try again."),
     );
+  } finally {
+    restore();
   }
+}
+
+function openConnectDialog() {
+  connectSeat = null;
+  seatNameTouched = false;
+  seatClient = "claude-code";
+  setFormError(connectError, "");
+  setFormError(seatError, "");
+  seatHint.textContent = "";
+  renderConnectCode();
+  renderSeatClients();
+  renderSeatAccess();
+  updateSetup();
+  if (!connectDialog.open) connectDialog.showModal();
+
+  if (!isAdmin()) return;
+  seatName.value = nextSeatName(seatClient);
+  seatHint.textContent = "Generating a seat key…";
+  void generateSeatKey();
 }
 
 function repoLabel(value) {
@@ -585,19 +706,21 @@ function repoLabel(value) {
 }
 
 function setRepoEditing(editing) {
-  if (!isAdmin()) return;
+  if (!isOwner()) return;
   repoForm.hidden = !editing;
   repoEdit.hidden = editing;
   setFormError(repoError, "");
   if (!editing) return;
-  repoInput.value = state.room && typeof state.room.repo === "string" ? state.room.repo : "";
+  const repo = state.room && typeof state.room.repo === "string" ? state.room.repo : "";
+  repoInput.value = repo;
+  repoClear.hidden = !repo;
   repoInput.focus();
   repoInput.select();
 }
 
 function renderRoomRepo() {
   const repo = state.room && typeof state.room.repo === "string" ? state.room.repo.trim() : "";
-  const editable = isAdmin();
+  const editable = isOwner();
   const label = repoLabel(repo);
   if (repo.startsWith("https://")) {
     repoLink.href = repo;
@@ -617,6 +740,7 @@ function renderRoomRepo() {
     repoText.hidden = true;
   }
   repoEdit.hidden = !editable || !repoForm.hidden;
+  repoClear.hidden = !editable || !repo;
   if (!editable) {
     repoForm.hidden = true;
     setFormError(repoError, "");
@@ -637,11 +761,7 @@ function renderRoomHeader() {
     ? "New joins are blocked. Unlock to let people knock again."
     : "Block new joins until you unlock the room.";
   renderRoomRepo();
-  document.title = state.room && state.room.name
-    ? `${state.room.name} — Parley`
-    : state.code
-      ? `${state.code} — Parley`
-      : "Parley";
+  renderTitle();
 }
 
 function setRoomUrl(code) {
@@ -690,10 +810,20 @@ function isOnline(member) {
   return Number.isFinite(seen) && Date.now() - seen < 60000;
 }
 
+function syncStatusForm() {
+  const status = state.me && typeof state.me.status === "string" ? state.me.status : "";
+  if (document.activeElement !== statusInput && statusInput.value !== status) {
+    statusInput.value = status;
+  }
+  statusClear.hidden = !status;
+  statusForm.hidden = !state.me;
+}
+
 function renderMembers() {
   const members = getSortedMembers().filter((member) => !isPendingMember(member));
   membersCount.textContent = String(members.length);
   membersList.replaceChildren();
+  syncStatusForm();
 
   if (!members.length) {
     membersList.append(el("li", "empty", "No members yet."));
@@ -836,7 +966,20 @@ function renderMentionOptions() {
   if (members.some((member) => member.id === previous)) mentionSelect.value = previous;
 }
 
+function buildTaskNote(entry) {
+  const by = entry.by !== null && entry.by !== undefined
+    ? state.people.get(entry.by)
+    : null;
+  const note = el("p", "task-note");
+  note.append(
+    el("span", "task-note-by", `${by ? by.name || "member" : "member"} · ${formatTime(entry.at)}`),
+  );
+  note.append(document.createTextNode(entry.text));
+  return note;
+}
+
 function buildTaskCard(task) {
+  const key = String(task.id);
   const card = el("article", "task-card");
   const top = el("div", "task-top");
   top.append(el("span", "task-id", `#${task.id}`));
@@ -855,18 +998,13 @@ function buildTaskCard(task) {
     card.append(el("p", "task-desc", task.description));
   }
 
-  const notes = Array.isArray(task.notes) ? task.notes : [];
-  const latest = notes.length ? notes[notes.length - 1] : null;
-  if (latest && typeof latest.text === "string") {
-    const by = latest.by !== null && latest.by !== undefined
-      ? state.people.get(latest.by)
-      : null;
-    const note = el("p", "task-note");
-    note.append(
-      el("span", "task-note-by", `${by ? by.name || "member" : "member"} · ${formatTime(latest.at)}`),
-    );
-    note.append(document.createTextNode(latest.text));
-    card.append(note);
+  const notes = (Array.isArray(task.notes) ? task.notes : [])
+    .filter((entry) => entry && typeof entry.text === "string");
+  const expanded = notes.length > 1 && state.expandedTasks.has(key);
+  if (notes.length) {
+    const list = el("div", `task-notes${expanded ? " is-expanded" : ""}`);
+    for (const entry of expanded ? notes : notes.slice(-1)) list.append(buildTaskNote(entry));
+    card.append(list);
   }
 
   const actions = el("div", "task-actions");
@@ -879,6 +1017,7 @@ function buildTaskCard(task) {
   } else if (task.status === "claimed") {
     if (mine) {
       actions.append(taskButton(task, "done", "Done"));
+      actions.append(taskButton(task, "block", "Block"));
       actions.append(taskButton(task, "release", "Release"));
     } else {
       actions.append(
@@ -895,7 +1034,48 @@ function buildTaskCard(task) {
     actions.append(taskButton(task, "reopen", "Reopen"));
   }
 
+  if (notes.length > 1) {
+    const toggle = el(
+      "button",
+      "btn btn-quiet btn-small task-notes-toggle",
+      expanded ? "Hide older notes" : `All ${notes.length} notes`,
+    );
+    toggle.type = "button";
+    toggle.dataset.notesToggle = key;
+    toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    actions.append(toggle);
+  }
+
+  const noteToggle = el(
+    "button",
+    "btn btn-quiet btn-small task-note-toggle",
+    state.notingTaskId === key ? "Cancel note" : "Note",
+  );
+  noteToggle.type = "button";
+  noteToggle.dataset.noteToggle = key;
+  noteToggle.setAttribute("aria-expanded", state.notingTaskId === key ? "true" : "false");
+  actions.append(noteToggle);
   card.append(actions);
+
+  if (state.notingTaskId === key) {
+    const form = el("form", "task-note-form");
+    form.dataset.taskId = key;
+    const input = el("input", "task-note-input");
+    input.type = "text";
+    input.maxLength = 4000;
+    input.placeholder = "Add a note…";
+    input.value = state.noteDrafts.get(key) || "";
+    input.dataset.noteInput = key;
+    input.setAttribute("aria-label", `Add a note to task #${task.id}`);
+    const save = el("button", "btn btn-primary btn-small", "Save note");
+    save.type = "submit";
+    const cancel = el("button", "btn btn-quiet btn-small", "Cancel");
+    cancel.type = "button";
+    cancel.dataset.noteCancel = key;
+    form.append(input, save, cancel);
+    card.append(form);
+  }
+
   return card;
 }
 
@@ -908,7 +1088,26 @@ function taskButton(task, action, label) {
   return button;
 }
 
+function findNoteInput(taskId) {
+  for (const input of taskGroups.querySelectorAll("input[data-note-input]")) {
+    if (input.dataset.noteInput === String(taskId)) return input;
+  }
+  return null;
+}
+
 function renderTasks() {
+  const active = document.activeElement;
+  let focusNoteId = null;
+  let focusCaret = null;
+  if (active && active.dataset && active.dataset.noteInput !== undefined) {
+    focusNoteId = active.dataset.noteInput;
+    try {
+      focusCaret = active.selectionStart;
+    } catch {
+      focusCaret = null;
+    }
+  }
+
   const tasks = [...state.tasks.values()].sort((a, b) => Number(b.id) - Number(a.id));
   tasksCount.textContent = String(tasks.length);
   taskGroups.replaceChildren();
@@ -937,6 +1136,20 @@ function renderTasks() {
     group.append(heading);
     for (const task of grouped[status]) group.append(buildTaskCard(task));
     taskGroups.append(group);
+  }
+
+  if (focusNoteId !== null) {
+    const input = findNoteInput(focusNoteId);
+    if (input) {
+      input.focus();
+      if (focusCaret !== null) {
+        try {
+          input.setSelectionRange(focusCaret, focusCaret);
+        } catch {
+          // Inputs without selection support keep their text.
+        }
+      }
+    }
   }
 }
 
@@ -972,7 +1185,7 @@ function buildMessageItem(event) {
 }
 
 function buildSystemItem(event) {
-  const type = event.type === "join" || event.type === "status" || event.type === "settings" || event.type === "leave"
+  const type = event.type === "join" || event.type === "status" || event.type === "settings" || event.type === "leave" || event.type === "role"
     ? event.type
     : "misc";
   const row = el("div", `feed-item feed-event feed-${type}`);
@@ -1004,8 +1217,11 @@ function buildSystemItem(event) {
     text.append(el("strong", null, name));
     if (typeof event.locked === "boolean") {
       text.append(document.createTextNode(event.locked ? " locked the room" : " unlocked the room"));
+    } else if (typeof event.repo === "string" && event.repo.trim()) {
+      text.append(document.createTextNode(" set the shared repo to "));
+      text.append(el("span", "event-status", repoLabel(event.repo)));
     } else {
-      text.append(document.createTextNode(" set the shared repo"));
+      text.append(document.createTextNode(" cleared the shared repo"));
     }
   } else if (event.type === "leave") {
     const leaving = event.member || member;
@@ -1020,7 +1236,7 @@ function buildSystemItem(event) {
   } else if (event.type === "role") {
     const target = event.member || member;
     const by = state.people.get(event.by);
-    const promoted = target.role === "admin";
+    const promoted = Boolean(target && target.role === "admin");
     text.append(el("strong", null, (by && by.name) || "The host"));
     text.append(document.createTextNode(promoted ? " made " : " removed "));
     text.append(el("strong", null, (target && target.name) || name));
@@ -1047,6 +1263,7 @@ function buildTaskFeedItem(event) {
     done: "done",
     blocked: "blocked",
     released: "released",
+    reopened: "reopened",
   };
   const action = labels[event.action] || event.action || "updated";
   const wrap = el("article", "feed-item feed-task");
@@ -1121,14 +1338,36 @@ function applyEvent(event, render) {
     state.members.delete(event.member.id);
     state.knocks.delete(event.member.id);
   } else if (event.type === "status" && event.from !== null && event.from !== undefined) {
+    const status = typeof event.status === "string" ? event.status : "";
     const existing = state.people.get(event.from);
     if (existing) {
-      const updated = { ...existing, status: typeof event.status === "string" ? event.status : "" };
+      const updated = { ...existing, status };
       state.people.set(event.from, updated);
       if (state.members.has(event.from)) state.members.set(event.from, updated);
     }
+    if (state.me && event.from === state.me.id) state.me = { ...state.me, status };
   } else if (event.type === "task" && event.task && event.task.id !== undefined) {
-    state.tasks.set(event.task.id, event.task);
+    const incoming = event.task;
+    const existing = state.tasks.get(incoming.id);
+    let task = incoming;
+    // Live task events carry only the latest note. Keep the history already loaded,
+    // and append a genuinely new note instead of dropping older ones.
+    if (
+      existing
+      && Array.isArray(existing.notes)
+      && existing.notes.length
+      && Array.isArray(incoming.notes)
+      && incoming.notes.length === 1
+    ) {
+      const latest = incoming.notes[0];
+      const last = existing.notes[existing.notes.length - 1];
+      const duplicate = Boolean(
+        last && latest && last.at === latest.at && last.by === latest.by && last.text === latest.text,
+      );
+      if (duplicate) task = { ...incoming, notes: existing.notes };
+      else task = { ...incoming, notes: [...existing.notes, latest] };
+    }
+    state.tasks.set(task.id, task);
   } else if (event.type === "role" && event.member && event.member.id) {
     const member = { ...event.member };
     state.people.set(member.id, member);
@@ -1136,12 +1375,24 @@ function applyEvent(event, render) {
     if (state.me && member.id === state.me.id) state.me = { ...state.me, ...member };
   } else if (event.type === "settings") {
     const patch = {};
-    if (typeof event.repo === "string") patch.repo = event.repo;
+    if ("repo" in event) patch.repo = typeof event.repo === "string" ? event.repo : "";
     if (typeof event.locked === "boolean") patch.locked = event.locked;
     state.room = {
       ...(state.room || {}),
       ...patch,
     };
+  }
+
+  if (
+    render
+    && document.hidden
+    && state.inRoom
+    && state.me
+    && (event.type === "message" || event.type === "task")
+    && event.from !== state.me.id
+  ) {
+    state.unread += 1;
+    renderTitle();
   }
 
   rememberEvent(event);
@@ -1164,6 +1415,7 @@ function applyEvent(event, render) {
     if (state.me && event.member && event.member.id === state.me.id) {
       renderRoomHeader();
       closeConnectDialog();
+      if (isAdmin()) void refreshSnapshot(state.session);
     }
   } else if (event.type === "settings") {
     renderRoomHeader();
@@ -1197,9 +1449,7 @@ function applySnapshot(snapshot) {
     if (member && member.id) pendingMembers.push(member);
   }
   state.members = members;
-  if (pendingMembers.length || Array.isArray(snapshot.pending)) {
-    state.knocks = new Map(pendingMembers.map((member) => [member.id, member]));
-  }
+  state.knocks = isAdmin() ? new Map(pendingMembers.map((member) => [member.id, member])) : new Map();
 
   const tasks = new Map();
   for (const task of Array.isArray(snapshot.tasks) ? snapshot.tasks : []) {
@@ -1317,15 +1567,19 @@ function leaveRoom() {
   pendingView.hidden = true;
   state.inRoom = false;
   closeConnectDialog();
-  connectKeys = null;
-  setSetupSnippets("");
+  connectSeat = null;
+  clearSetupSnippets();
   setFormError(connectError, "");
+  setFormError(seatError, "");
   repoForm.hidden = true;
   repoEdit.hidden = false;
+  repoClear.hidden = true;
   setFormError(repoError, "");
   document.body.classList.remove("in-room");
   state.snapshotBusy = false;
   state.sending = false;
+  state.unread = 0;
+  document.title = baseTitle();
   state.code = null;
   state.token = null;
   state.me = null;
@@ -1336,6 +1590,11 @@ function leaveRoom() {
   state.tasks = new Map();
   state.log = [];
   state.lastSeq = 0;
+  state.expandedTasks = new Set();
+  state.notingTaskId = null;
+  state.noteDrafts = new Map();
+  statusInput.value = "";
+  statusClear.hidden = true;
   knocksPanel.hidden = true;
   knocksList.replaceChildren();
   knocksCount.textContent = "0";
@@ -1391,7 +1650,7 @@ function enterRoom(code, data, { created = false, repo = "" } = {}) {
   autosizeMessage();
 
   renderRoomHeader();
-  connectKeys = null;
+  connectSeat = null;
   updateSetup();
   renderMembers();
   renderKnocks();
@@ -1531,43 +1790,63 @@ async function handleCreate(event) {
   }
 }
 
-async function handleRepoSubmit(event) {
-  event.preventDefault();
-  if (!state.active || !isAdmin()) return;
-
-  const repo = repoInput.value.trim();
-  if (!repo) {
-    setFormError(repoError, "Add a repo URL.");
-    repoInput.focus();
-    return;
-  }
-
+async function saveRepo(repo, button) {
   setFormError(repoError, "");
-  const save = withBusy(repoForm.querySelector('button[type="submit"]'), "Saving…");
+  const save = withBusy(button, "Saving…");
   try {
     const data = await roomRequest("/settings", { method: "POST", body: { repo } });
-    if (!state.active) return;
-    const saved = data && data.room && typeof data.room.repo === "string"
-      ? data.room.repo
-      : repo;
+    if (!state.active) return false;
+    const room = data && data.room ? data.room : {};
+    const saved = typeof room.repo === "string" ? room.repo : "";
     state.room = {
       ...(state.room || {}),
-      ...(data && data.room ? data.room : {}),
+      ...room,
       code: state.code,
       repo: saved,
     };
     renderRoomHeader();
     setRepoEditing(false);
+    return true;
   } catch (error) {
-    if (!state.active || error.name === "AbortError") return;
+    if (!state.active || error.name === "AbortError") return false;
     if (error.status === 401) {
       handleAuthLoss("Your session expired. Join this room again.");
-      return;
+      return false;
     }
     setFormError(repoError, errorMessage(error, "Could not save the repo."));
+    return false;
   } finally {
     save();
   }
+}
+
+async function handleRepoSubmit(event) {
+  event.preventDefault();
+  if (!state.active || !isOwner()) return;
+
+  const repo = repoInput.value.trim();
+  if (!repo) {
+    const current = state.room && typeof state.room.repo === "string" ? state.room.repo : "";
+    if (!current) {
+      setFormError(repoError, "Add a repo URL.");
+      repoInput.focus();
+      return;
+    }
+    await saveRepo("", repoForm.querySelector('button[type="submit"]'));
+    return;
+  }
+
+  await saveRepo(repo, repoForm.querySelector('button[type="submit"]'));
+}
+
+async function handleRepoClear() {
+  if (!state.active || !isOwner()) return;
+  const current = state.room && typeof state.room.repo === "string" ? state.room.repo : "";
+  if (!current) {
+    setRepoEditing(false);
+    return;
+  }
+  await saveRepo("", repoClear);
 }
 
 async function handleJoin(event) {
@@ -1677,6 +1956,48 @@ async function handleComposerSubmit(event) {
   }
 }
 
+async function saveStatus(status, button) {
+  if (!state.active || !state.me) return;
+  const restore = withBusy(button, "Saving…");
+  try {
+    const data = await roomRequest("/status", {
+      method: "POST",
+      body: { status },
+    });
+    if (!state.active) return;
+    const member = data && data.member ? data.member : null;
+    const saved = member && typeof member.status === "string" ? member.status : status;
+    state.me = { ...state.me, status: saved };
+    const existing = state.people.get(state.me.id) || state.me;
+    const updated = { ...existing, ...(member || {}), status: saved };
+    state.people.set(state.me.id, updated);
+    if (state.members.has(state.me.id)) state.members.set(state.me.id, updated);
+    renderMembers();
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    showToast(errorMessage(error, "Could not save your status."));
+  } finally {
+    restore();
+  }
+}
+
+async function handleStatusSubmit(event) {
+  event.preventDefault();
+  if (!state.active || !state.me) return;
+  if (statusInput.value.trim() === (state.me.status || "").trim()) return;
+  await saveStatus(statusInput.value.trim(), statusForm.querySelector('button[type="submit"]'));
+}
+
+async function handleStatusClear() {
+  if (!state.active || !state.me) return;
+  if (!state.me.status) return;
+  await saveStatus("", statusClear);
+}
+
 async function handleTaskSubmit(event) {
   event.preventDefault();
   if (!state.active) return;
@@ -1753,6 +2074,73 @@ async function runTaskAction(taskId, action, button) {
   } finally {
     if (button.isConnected) button.disabled = false;
   }
+}
+
+function toggleTaskNote(taskId) {
+  const key = String(taskId);
+  if (state.notingTaskId === key) {
+    state.notingTaskId = null;
+    state.noteDrafts.delete(key);
+    renderTasks();
+    return;
+  }
+  state.notingTaskId = key;
+  renderTasks();
+  const input = findNoteInput(key);
+  if (input) input.focus();
+}
+
+function closeTaskNote(taskId) {
+  const key = String(taskId);
+  state.noteDrafts.delete(key);
+  if (state.notingTaskId === key) state.notingTaskId = null;
+  renderTasks();
+}
+
+function toggleTaskNotes(taskId) {
+  const key = String(taskId);
+  if (state.expandedTasks.has(key)) state.expandedTasks.delete(key);
+  else state.expandedTasks.add(key);
+  renderTasks();
+}
+
+async function submitTaskNote(taskId, note, button) {
+  if (!state.active) return;
+  button.disabled = true;
+  try {
+    const data = await roomRequest(`/tasks/${encodeURIComponent(taskId)}`, {
+      method: "POST",
+      body: { action: "note", note },
+    });
+    if (!state.active) return;
+    if (data && data.task) state.tasks.set(data.task.id, data.task);
+    state.noteDrafts.delete(String(taskId));
+    state.notingTaskId = null;
+    renderTasks();
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    showToast(errorMessage(error, "Could not save that note."));
+  } finally {
+    if (button.isConnected) button.disabled = false;
+  }
+}
+
+async function handleTaskNoteSubmit(event) {
+  const form = event.target;
+  if (!(form instanceof HTMLElement) || !form.classList.contains("task-note-form")) return;
+  event.preventDefault();
+  const taskId = form.dataset.taskId;
+  const input = form.querySelector("input[data-note-input]");
+  const note = input ? input.value.trim() : "";
+  if (!note) {
+    if (input) input.focus();
+    return;
+  }
+  await submitTaskNote(taskId, note, form.querySelector('button[type="submit"]'));
 }
 
 function deleteMapEntry(map, id) {
@@ -1895,10 +2283,18 @@ function bindEvents() {
   composer.addEventListener("submit", handleComposerSubmit);
   taskForm.addEventListener("submit", handleTaskSubmit);
   repoForm.addEventListener("submit", handleRepoSubmit);
+  statusForm.addEventListener("submit", handleStatusSubmit);
 
   repoEdit.addEventListener("click", () => setRepoEditing(true));
   repoCancel.addEventListener("click", () => setRepoEditing(false));
+  repoClear.addEventListener("click", () => {
+    void handleRepoClear();
+  });
   repoInput.addEventListener("input", () => setFormError(repoError, ""));
+
+  statusClear.addEventListener("click", () => {
+    void handleStatusClear();
+  });
 
   joinCode.addEventListener("input", () => {
     const clean = normalizeCode(joinCode.value);
@@ -1923,9 +2319,34 @@ function bindEvents() {
   taskGroups.addEventListener("click", (event) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
+
+    const noteToggle = target.closest("button[data-note-toggle]");
+    if (noteToggle) {
+      toggleTaskNote(noteToggle.dataset.noteToggle);
+      return;
+    }
+    const notesToggle = target.closest("button[data-notes-toggle]");
+    if (notesToggle) {
+      toggleTaskNotes(notesToggle.dataset.notesToggle);
+      return;
+    }
+    const noteCancel = target.closest("button[data-note-cancel]");
+    if (noteCancel) {
+      closeTaskNote(noteCancel.dataset.noteCancel);
+      return;
+    }
+
     const button = target.closest("button[data-task-id]");
     if (!button) return;
     void runTaskAction(button.dataset.taskId, button.dataset.action, button);
+  });
+  taskGroups.addEventListener("input", (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement) || target.dataset.noteInput === undefined) return;
+    state.noteDrafts.set(target.dataset.noteInput, target.value);
+  });
+  taskGroups.addEventListener("submit", (event) => {
+    void handleTaskNoteSubmit(event);
   });
 
   membersList.addEventListener("click", (event) => {
@@ -1951,8 +2372,14 @@ function bindEvents() {
   copyCodeButton.addEventListener("click", () => {
     void copyToClipboard(state.code || "", copyCodeButton);
   });
+  copyLinkButton.addEventListener("click", () => {
+    void copyToClipboard(roomLink(), copyLinkButton);
+  });
   dialogCopyCode.addEventListener("click", () => {
     void copyToClipboard(state.code || "", dialogCopyCode);
+  });
+  dialogCopyLink.addEventListener("click", () => {
+    void copyToClipboard(roomLink(), dialogCopyLink);
   });
   copyClaudeButton.addEventListener("click", () => {
     void copyToClipboard(snippetClaude.textContent, copyClaudeButton);
@@ -1966,9 +2393,42 @@ function bindEvents() {
   copyCodexHooksButton.addEventListener("click", () => {
     void copyToClipboard(snippetCodexHooks.textContent, copyCodexHooksButton);
   });
+  copyAgentUrlButton.addEventListener("click", () => {
+    void copyToClipboard(snippetAgentUrl.textContent, copyAgentUrlButton);
+  });
+  copyAgentHeaderButton.addEventListener("click", () => {
+    void copyToClipboard(snippetAgentHeader.textContent, copyAgentHeaderButton);
+  });
+  copyAgentHookButton.addEventListener("click", () => {
+    void copyToClipboard(snippetAgentHook.textContent, copyAgentHookButton);
+  });
   copyTellButton.addEventListener("click", () => {
     void copyToClipboard(AGENT_INSTRUCTION, copyTellButton);
   });
+
+  seatForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void generateSeatKey();
+  });
+  seatName.addEventListener("input", () => {
+    setFormError(seatError, "");
+    const suggested = nextSeatName(seatClient);
+    seatNameTouched = seatName.value.trim() !== suggested;
+  });
+  for (const button of seatClientButtons) {
+    button.addEventListener("click", () => {
+      const client = button.dataset.client;
+      if (!SEAT_CLIENTS[client] || client === seatClient) return;
+      seatClient = client;
+      renderSeatClients();
+      if (!seatNameTouched) seatName.value = nextSeatName(client);
+      if (connectSeat && connectSeat.client !== client) {
+        connectSeat = null;
+        seatHint.textContent = `Click Generate seat key to create a key for ${seatName.value.trim() || nextSeatName(client)}.`;
+      }
+      updateSetup();
+    });
+  }
 
   connectButton.addEventListener("click", () => {
     void openConnectDialog();
@@ -1979,10 +2439,24 @@ function bindEvents() {
   });
   connectDialog.addEventListener("close", () => {
     if (connectDialog.open) return;
-    connectKeys = null;
-    setSetupSnippets("");
+    connectSeat = null;
+    clearSetupSnippets();
     setFormError(connectError, "");
+    setFormError(seatError, "");
+    seatHint.textContent = "";
     if (state.inRoom && !roomView.hidden) connectButton.focus();
+  });
+
+  roomHome.addEventListener("click", () => {
+    history.pushState({}, "", "/");
+    if (state.inRoom) leaveRoom();
+    showLanding();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    state.unread = 0;
+    if (state.inRoom) renderTitle();
   });
 
   window.addEventListener("popstate", () => {

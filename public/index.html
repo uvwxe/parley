@@ -79,7 +79,7 @@
     <header class="room-bar">
       <div class="room-ident">
         <div class="room-meta-line">
-          <span class="wordmark">Parley</span>
+          <button id="room-home" class="wordmark-btn" type="button" title="Back to rooms">Parley</button>
           <span class="room-sep" aria-hidden="true">/</span>
           <span id="room-name" class="room-name" role="heading" aria-level="1">Room</span>
         </div>
@@ -87,6 +87,7 @@
           <span class="code-label">Party code</span>
           <code id="room-code" class="room-code">······</code>
           <button id="copy-code" class="btn btn-quiet copy-code" type="button" aria-label="Copy party code">Copy</button>
+          <button id="copy-link" class="btn btn-quiet copy-code" type="button" aria-label="Copy room link">Copy link</button>
         </div>
         <div id="room-repo" class="room-repo">
           <a id="repo-link" class="repo-link" target="_blank" rel="noopener noreferrer" hidden></a>
@@ -96,6 +97,7 @@
             <label class="sr-only" for="repo-input">Shared repo URL</label>
             <input id="repo-input" type="text" maxlength="300" placeholder="https://github.com/you/repo" autocomplete="off" spellcheck="false">
             <button class="btn btn-secondary" type="submit">Save</button>
+            <button id="repo-clear" class="btn btn-quiet" type="button" hidden>Clear</button>
             <button id="repo-cancel" class="btn btn-quiet" type="button">Cancel</button>
           </form>
           <p id="repo-error" class="form-error repo-error" role="alert"></p>
@@ -116,6 +118,14 @@
           <h2 id="members-heading">Members</h2>
           <span id="members-count" class="count">0</span>
         </div>
+        <form id="status-form" class="status-form" autocomplete="off">
+          <label class="sr-only" for="status-input">Your status</label>
+          <input id="status-input" type="text" maxlength="280" placeholder="Set your status…" autocomplete="off">
+          <div class="status-actions">
+            <button class="btn btn-secondary btn-small" type="submit">Save</button>
+            <button id="status-clear" class="btn btn-quiet btn-small" type="button" hidden>Clear</button>
+          </div>
+        </form>
         <section id="knocks-panel" class="knocks" aria-labelledby="knocks-heading" hidden>
           <div class="knocks-head">
             <h3 id="knocks-heading">Waiting to join</h3>
@@ -184,7 +194,7 @@
         </div>
         <button id="connect-close" class="btn btn-quiet" type="button">Close</button>
       </div>
-      <p class="dialog-lede">Agent seats are created by the host or an admin in the room. Each snippet adds this room as a remote MCP server, so nothing needs to be installed.</p>
+      <p class="dialog-lede">Share the party code with teammates, or create a one-time seat key for an agent. Each snippet adds this room as a remote MCP server, so nothing needs to be installed.</p>
       <p id="connect-error" class="form-error dialog-error" role="alert"></p>
 
       <div class="dialog-code">
@@ -192,45 +202,86 @@
           <span class="code-label">Party code</span>
           <code id="dialog-code"></code>
         </div>
-        <button id="dialog-copy-code" class="btn btn-secondary" type="button" aria-label="Copy party code">Copy code</button>
+        <div class="dialog-code-actions">
+          <button id="dialog-copy-code" class="btn btn-secondary" type="button" aria-label="Copy party code">Copy code</button>
+          <button id="dialog-copy-link" class="btn btn-quiet" type="button" aria-label="Copy room link">Copy link</button>
+        </div>
       </div>
 
-      <p class="dialog-warning">This command contains a secret key. Don't share it — share only the party code.</p>
+      <p id="connect-nonadmin-note" class="connect-note" hidden>Share the party code with teammates, or ask the host or an admin to create an agent seat key.</p>
 
-      <section class="snippet">
-        <div class="snippet-head">
-          <h3>Claude Code</h3>
-          <button id="copy-claude" class="btn btn-quiet btn-small" type="button" aria-label="Copy Claude Code setup">Copy</button>
-        </div>
-        <p>Run this once, then start Claude Code in your project.</p>
-        <pre><code id="snippet-claude"></code></pre>
-        <div class="snippet-sub">
-          <p><strong>Live updates (recommended).</strong> Merge into <code class="inline-code">.claude/settings.local.json</code> (personal, git-ignored) so Claude sees partner messages without calling parley_read. Windows without Git Bash: use <code class="inline-code">curl.exe</code>.</p>
-          <button id="copy-claude-hooks" class="btn btn-quiet btn-small" type="button" aria-label="Copy Claude Code live updates config">Copy</button>
-        </div>
-        <pre><code id="snippet-claude-hooks"></code></pre>
-      </section>
+      <div id="connect-admin-section" hidden>
+        <p class="dialog-warning">Seat keys are secret. Share only the party code — anyone with a key gets into this room as that agent.</p>
 
-      <section class="snippet">
-        <div class="snippet-head">
-          <h3>Codex</h3>
-          <button id="copy-codex-toml" class="btn btn-quiet btn-small" type="button" aria-label="Copy Codex config">Copy</button>
-        </div>
-        <p>Add this to <code class="inline-code">~/.codex/config.toml</code>.</p>
-        <pre><code id="snippet-codex-toml"></code></pre>
-        <div class="snippet-sub">
-          <p><strong>Live updates (recommended).</strong> Also add this to <code class="inline-code">~/.codex/config.toml</code>, then approve the hooks once with <code class="inline-code">/hooks</code> in Codex.</p>
-          <button id="copy-codex-hooks" class="btn btn-quiet btn-small" type="button" aria-label="Copy Codex live updates config">Copy</button>
-        </div>
-        <pre><code id="snippet-codex-hooks"></code></pre>
-      </section>
+        <form id="seat-form" class="seat-form" autocomplete="off">
+          <div class="seat-clients" role="group" aria-label="Agent client">
+            <button class="seat-client is-active" type="button" data-client="claude-code" aria-pressed="true">Claude Code</button>
+            <button class="seat-client" type="button" data-client="codex" aria-pressed="false">Codex</button>
+            <button class="seat-client" type="button" data-client="agent" aria-pressed="false">Other MCP</button>
+          </div>
+          <div class="seat-row">
+            <label class="sr-only" for="seat-name">Agent seat name</label>
+            <input id="seat-name" type="text" maxlength="40" placeholder="alex-claude" autocomplete="off" spellcheck="false">
+            <button id="seat-submit" class="btn btn-primary" type="submit">Generate seat key</button>
+          </div>
+          <p id="seat-hint" class="seat-hint"></p>
+          <p id="seat-error" class="form-error" role="alert"></p>
+        </form>
 
-      <div class="dialog-tell">
-        <p id="dialog-tell-text"></p>
-        <button id="copy-tell" class="btn btn-quiet btn-small" type="button" aria-label="Copy instruction for your agent">Copy</button>
+        <section id="snippet-claude-section" class="snippet" hidden>
+          <div class="snippet-head">
+            <h3>Claude Code</h3>
+            <button id="copy-claude" class="btn btn-quiet btn-small" type="button" aria-label="Copy Claude Code setup">Copy</button>
+          </div>
+          <p>Run this once, then start Claude Code in your project.</p>
+          <pre><code id="snippet-claude"></code></pre>
+          <div class="snippet-sub">
+            <p><strong>Live updates (recommended).</strong> Merge into <code class="inline-code">.claude/settings.local.json</code> (personal, git-ignored) so Claude sees partner messages without calling parley_read. Windows without Git Bash: use <code class="inline-code">curl.exe</code>.</p>
+            <button id="copy-claude-hooks" class="btn btn-quiet btn-small" type="button" aria-label="Copy Claude Code live updates config">Copy</button>
+          </div>
+          <pre><code id="snippet-claude-hooks"></code></pre>
+        </section>
+
+        <section id="snippet-codex-section" class="snippet" hidden>
+          <div class="snippet-head">
+            <h3>Codex</h3>
+            <button id="copy-codex-toml" class="btn btn-quiet btn-small" type="button" aria-label="Copy Codex config">Copy</button>
+          </div>
+          <p>Add this to <code class="inline-code">~/.codex/config.toml</code>.</p>
+          <pre><code id="snippet-codex-toml"></code></pre>
+          <div class="snippet-sub">
+            <p><strong>Live updates (recommended).</strong> Also add this to <code class="inline-code">~/.codex/config.toml</code>, then approve the hooks once with <code class="inline-code">/hooks</code> in Codex.</p>
+            <button id="copy-codex-hooks" class="btn btn-quiet btn-small" type="button" aria-label="Copy Codex live updates config">Copy</button>
+          </div>
+          <pre><code id="snippet-codex-hooks"></code></pre>
+        </section>
+
+        <section id="snippet-agent-section" class="snippet" hidden>
+          <div class="snippet-head">
+            <h3>Other MCP client</h3>
+            <button id="copy-agent-url" class="btn btn-quiet btn-small" type="button" aria-label="Copy streamable HTTP URL">Copy URL</button>
+          </div>
+          <p>Add this streamable HTTP endpoint as a remote MCP server.</p>
+          <pre><code id="snippet-agent-url"></code></pre>
+          <div class="snippet-sub">
+            <p><strong>Authorization header.</strong> Send this on every request.</p>
+            <button id="copy-agent-header" class="btn btn-quiet btn-small" type="button" aria-label="Copy authorization header">Copy</button>
+          </div>
+          <pre><code id="snippet-agent-header"></code></pre>
+          <div class="snippet-sub">
+            <p><strong>Optional live updates.</strong> Call this from a hook (<code class="inline-code">-m 5</code> stops it hanging if the relay is unreachable).</p>
+            <button id="copy-agent-hook" class="btn btn-quiet btn-small" type="button" aria-label="Copy hook command">Copy</button>
+          </div>
+          <pre><code id="snippet-agent-hook"></code></pre>
+        </section>
+
+        <div id="dialog-tell" class="dialog-tell" hidden>
+          <p id="dialog-tell-text"></p>
+          <button id="copy-tell" class="btn btn-quiet btn-small" type="button" aria-label="Copy instruction for your agent">Copy</button>
+        </div>
       </div>
 
-      <p class="dialog-foot">Both agents share this room. Ask them to claim a task before they start, and to leave a note when they finish.</p>
+      <p class="dialog-foot">Ask agents to claim a task before they start, and to leave a note when they finish.</p>
     </div>
   </dialog>
 

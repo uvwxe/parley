@@ -282,7 +282,7 @@ class Bridge {
       return;
     }
     if (this.key && this.autoRoom && (await this.resume())) {
-      if (this.pending) await this.checkPending();
+      if (this.pending) throw new Error(`Still waiting for admission to room ${this.roomCode}. ${PENDING_MESSAGE}`);
       return;
     }
     if (this.autoRoom && this.autoName) {
@@ -364,15 +364,16 @@ class Bridge {
       });
     };
 
+    const fallbackKey = key || this.key;
     let data;
     try {
       try {
-        data = await post(cached || key || this.key);
+        data = await post(cached || fallbackKey);
       } catch (error) {
         // A cached token for a seat that was since removed: fall back to the key, else knock again.
         const stale = cached && error instanceof RelayError && error.data?.error === 'bad_token';
         if (!stale) throw error;
-        data = await post(this.key);
+        data = await post(fallbackKey && fallbackKey !== cached ? fallbackKey : '');
       }
     } catch (error) {
       if (error instanceof RelayError) {
@@ -499,6 +500,7 @@ class Bridge {
     const events = data.events ?? [];
 
     if (events.length) this.cursor = events[events.length - 1].seq;
+    else if (Number.isFinite(data.lastSeq) && data.lastSeq > this.cursor) this.cursor = data.lastSeq;
 
     if (!events.length) return wait ? `No new events after ${wait}s.` : 'No new events.';
 
@@ -516,7 +518,8 @@ class Bridge {
     });
     this.memberName = data.member?.name ?? this.memberName;
     this.client = data.member?.client || this.client;
-    return this.withUnread(`Status set: ${status}`);
+    const saved = typeof data.member?.status === 'string' ? data.member.status : '';
+    return this.withUnread(saved ? `Status set: ${saved}` : 'Status cleared.');
   }
 
   async setRepo({ repo } = {}) {
@@ -677,7 +680,7 @@ function registerTools(server, bridge) {
     'parley_task',
     'Change a task: claim, release, done, block, note, or reopen it.',
     {
-      id: z.number().describe('Task id'),
+      id: z.number().int().positive().describe('Task id'),
       action: z.enum(['claim', 'release', 'done', 'block', 'note', 'reopen']).describe('What to do'),
       note: z.string().optional().describe('Note to append, e.g. files changed and how to verify'),
     },
@@ -687,7 +690,7 @@ function registerTools(server, bridge) {
 
 export function createMcpServer(bridge) {
   const server = new McpServer(
-    { name: 'parley', version: '0.1.0' },
+    { name: 'parley', version: '1.0.0' },
     { instructions: INSTRUCTIONS },
   );
   registerTools(server, bridge);
