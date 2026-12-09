@@ -9,8 +9,9 @@ import { createServer } from '../src/server.js';
 import { redact } from '../src/store.js';
 
 async function startRelay(options = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-audit-'));
-  const server = createServer({ dataFile: path.join(dir, 'rooms.json'), ...options });
+  // A caller-owned dataFile lives in the caller's dir: an unused temp dir here would leak.
+  const dir = options.dataFile ? null : fs.mkdtempSync(path.join(os.tmpdir(), 'parley-audit-'));
+  const server = createServer({ dataFile: dir && path.join(dir, 'rooms.json'), ...options });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
@@ -24,7 +25,7 @@ async function startRelay(options = {}) {
         server.close((error) => (error ? reject(error) : resolve()));
         server.closeAllConnections?.();
       });
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (dir) fs.rmSync(dir, { recursive: true, force: true });
     },
   };
 }
@@ -232,7 +233,7 @@ test('an anonymous MCP flood evicts anonymous sessions before an admitted agent'
 
     const alive = await fetch(`${relay.base}/mcp`, {
       method: 'GET',
-      headers: { 'mcp-session-id': agent.sessionId },
+      headers: { 'mcp-session-id': agent.sessionId, authorization: auth.authorization },
       signal: AbortSignal.timeout(500),
     }).catch((error) => ({ status: error.name === 'TimeoutError' ? 'streaming' : error }));
     assert.notEqual(alive.status, 404);

@@ -15,6 +15,11 @@ function missingValue(flag) {
   process.exit(1);
 }
 
+if (args.includes('-h') || args.includes('--help')) {
+  usage();
+  process.exit(0);
+}
+
 if (command === 'serve') {
   let port;
   let host;
@@ -32,6 +37,9 @@ if (command === 'serve') {
     } else if (arg.startsWith('--host=')) {
       host = arg.slice('--host='.length);
       if (!host) missingValue('--host');
+    } else {
+      console.error(`Unknown option: ${arg}`);
+      process.exit(1);
     }
   }
   if (port !== undefined && (!Number.isInteger(Number(port)) || Number(port) < 0 || Number(port) > 65535)) {

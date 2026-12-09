@@ -347,7 +347,7 @@ class Bridge {
     }
   }
 
-  async join({ code, name, client, key } = {}) {
+  async join({ code, name, client } = {}) {
     const roomCode = normalizeCode(code);
     const memberName = String(name ?? '').trim();
     if (!roomCode) throw new Error('A party code is required. Ask your human for a connect command or a party code.');
@@ -364,16 +364,17 @@ class Bridge {
       });
     };
 
-    const fallbackKey = key || this.key;
+    let reconnected = false;
     let data;
     try {
       try {
-        data = await post(cached || fallbackKey);
+        data = await post(cached || this.key);
+        reconnected = Boolean(cached);
       } catch (error) {
         // A cached token for a seat that was since removed: fall back to the key, else knock again.
         const stale = cached && error instanceof RelayError && error.data?.error === 'bad_token';
         if (!stale) throw error;
-        data = await post(fallbackKey && fallbackKey !== cached ? fallbackKey : '');
+        data = await post(this.key && this.key !== cached ? this.key : '');
       }
     } catch (error) {
       if (error instanceof RelayError) {
@@ -397,6 +398,9 @@ class Bridge {
         if (reason === 'too_many_pending') {
           throw new Error(`Room ${roomCode} has too many pending join requests. Try again later.`);
         }
+        if (reason === 'bad_token') {
+          throw new Error(`This key is no longer valid for room ${roomCode}: the invite expired or was already used, or you were removed. Ask your human for a new connect command; do not retry on your own.`);
+        }
       }
       throw error;
     }
@@ -413,8 +417,8 @@ class Bridge {
     if (this.pending) {
       return `Join request sent for room ${this.roomCode} as ${this.memberName}, but you are NOT admitted yet. ${PENDING_MESSAGE}`;
     }
-    const verb = cached ? 'Reconnected to' : 'Joined';
-    const suffix = cached ? '' : '\nCall parley_room to see the board and recent messages.';
+    const verb = reconnected ? 'Reconnected to' : 'Joined';
+    const suffix = reconnected ? '' : '\nCall parley_room to see the board and recent messages.';
     return this.withUnread(`${verb} room ${this.roomCode} as ${this.memberName} (${this.client}).${suffix}`);
   }
 

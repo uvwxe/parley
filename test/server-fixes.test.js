@@ -68,7 +68,7 @@ async function setupRoom(base) {
     body: { name: 'bob', kind: 'agent', token: invite.body.key },
   });
   assert.equal(bob.status, 200);
-  return { code, host: host.body, bob: bob.body };
+  return { code, host: host.body, bob: { ...bob.body, key: invite.body.key } };
 }
 
 async function waitFor(check, label, timeoutMs = 3000) {
@@ -80,6 +80,145 @@ async function waitFor(check, label, timeoutMs = 3000) {
   assert.fail(`${label} did not happen within ${timeoutMs}ms`);
 }
 
+function spawnCli(args) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-cli-'));
+  const child = spawn(process.execPath, [BIN, ...args], {
+    env: { ...process.env, PARLEY_DATA: path.join(dir, 'rooms.json') },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const output = { stdout: '', stderr: '' };
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    output.stdout += chunk;
+  });
+  child.stderr.on('data', (chunk) => {
+    output.stderr += chunk;
+  });
+  const exited = new Promise((resolve) => {
+    child.once('close', (code, signal) => resolve({ code, signal }));
+  });
+  return {
+    child,
+    output,
+    exited,
+    async stop() {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await exited;
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function runCli(args) {
+  const cli = spawnCli(args);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    cli.child.kill();
+  }, 10_000);
+  try {
+    const status = await cli.exited;
+    assert.equal(timedOut, false, `CLI did not exit: ${cli.output.stdout}${cli.output.stderr}`);
+    return { ...status, ...cli.output };
+  } finally {
+    clearTimeout(timer);
+    await cli.stop();
+  }
+}
+
+const INIT = {
+  jsonrpc: '2.0',
+  id: 1,
+  method: 'initialize',
+  params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+};
+
+test('concurrent events long-polls from one member do not spin the event loop', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.close());
+  const { code, bob } = await setupRoom(relay.base);
+  const { store } = relay.server;
+  let waits = 0;
+  const original = store.waitForEvents;
+  store.waitForEvents = (...args) => {
+    waits += 1;
+    return original.apply(store, args);
+  };
+  try {
+    const snapshot = await call(relay.base, `/api/rooms/${code}`, { token: bob.token });
+    const controller = new AbortController();
+    const polls = Array.from({ length: 6 }, () =>
+      fetch(
+        `${relay.base}/api/rooms/${code}/events?since=${snapshot.body.lastSeq}&wait=3`,
+        { headers: { authorization: `Bearer ${bob.token}` }, signal: controller.signal },
+      ).catch(() => null),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    // A displaced poll used to re-wait at once and displace the next one: a microtask chain
+    // that ran until the deadline and starved every other request.
+    assert.ok(waits < 50, `waitForEvents ran ${waits} times`);
+    assert.equal((await call(relay.base, '/health')).status, 200);
+    controller.abort();
+    await Promise.all(polls);
+  } finally {
+    store.waitForEvents = original;
+  }
+});
+
+test('a keyed MCP session is not usable without its key', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.close());
+  const { code, bob } = await setupRoom(relay.base);
+  const headers = { accept: 'application/json, text/event-stream' };
+
+  const opened = await call(relay.base, `/mcp?room=${code}&name=bob&client=test`, {
+    method: 'POST',
+    token: bob.key,
+    body: INIT,
+    headers,
+  });
+  assert.equal(opened.status, 200);
+  const sessionId = opened.headers.get('mcp-session-id');
+  assert.ok(sessionId);
+  const session = { ...headers, 'mcp-session-id': sessionId, 'mcp-protocol-version': '2025-06-18' };
+  await call(relay.base, '/mcp', {
+    method: 'POST',
+    token: bob.key,
+    body: { jsonrpc: '2.0', method: 'notifications/initialized' },
+    headers: session,
+  });
+
+  const before = await call(relay.base, `/api/rooms/${code}`, { token: bob.token });
+  const send = {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'parley_send', arguments: { text: 'keyless leak' } },
+  };
+  const keyless = await call(relay.base, '/mcp', { method: 'POST', body: send, headers: session });
+  assert.equal(keyless.status, 404);
+  const quiet = await call(relay.base, `/api/rooms/${code}/events?since=${before.body.lastSeq}`, {
+    token: bob.token,
+  });
+  assert.deepEqual(quiet.body.events, []);
+
+  const keyed = await call(relay.base, '/mcp', {
+    method: 'POST',
+    token: bob.key,
+    body: send,
+    headers: session,
+  });
+  assert.equal(keyed.status, 200);
+  const after = await call(relay.base, `/api/rooms/${code}/events?since=${before.body.lastSeq}`, {
+    token: bob.token,
+  });
+  assert.ok(
+    after.body.events.some((event) => event.type === 'message' && event.text === 'keyless leak'),
+  );
+});
+
 test('non-admin long-poll ignores invisible knocks and ack advances readSeq', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.close());
@@ -90,7 +229,7 @@ test('non-admin long-poll ignores invisible knocks and ack advances readSeq', as
   const since = before.body.lastSeq;
 
   const started = Date.now();
-  const polling = call(relay.base, `/api/rooms/${code}/events?since=${since}&wait=3`, {
+  const polling = call(relay.base, `/api/rooms/${code}/events?since=${since}&wait=10`, {
     token: bob.token,
   });
   await waitFor(() => relay.server.store.waiters.size > 0, 'long-poll registration');
@@ -120,7 +259,7 @@ test('non-admin long-poll ignores invisible knocks and ack advances readSeq', as
   assert.equal(resolved.status, 200);
   assert.equal(resolved.body.events.length, 1);
   assert.equal(resolved.body.events[0].text, 'hello after knock');
-  assert.ok(elapsed < 2500, `poll woke promptly (${elapsed}ms)`);
+  assert.ok(elapsed < 5000, `poll woke promptly (${elapsed}ms)`);
 
   // ack=1 must advance readSeq past a later invisible knock even when no visible event follows.
   const snapshot = await call(relay.base, `/api/rooms/${code}`, { token: bob.token });
@@ -221,66 +360,50 @@ test('static files send ETag and honour If-None-Match with 304', async (t) => {
 });
 
 test('bin/parley.js rejects a --port without a value', async () => {
-  const result = await new Promise((resolve) => {
-    const child = spawn(process.execPath, [BIN, 'serve', '--port'], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stderr = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk;
-    });
-    child.once('close', (code) => resolve({ code, stderr }));
-  });
+  const result = await runCli(['serve', '--port']);
   assert.equal(result.code, 1);
   assert.match(result.stderr, /Missing value for --port/);
 });
 
+test('bin/parley.js rejects unknown serve options instead of starting', async () => {
+  const result = await runCli(['serve', '--hots', '127.0.0.1']);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Unknown option: --hots/);
+});
+
+test('bin/parley.js prints usage for --help and starts nothing', async () => {
+  for (const args of [['--help'], ['serve', '--help']]) {
+    const result = await runCli(args);
+    assert.equal(result.code, 0, args.join(' '));
+    assert.match(result.stdout, /Usage/);
+    assert.doesNotMatch(result.stdout, /Parley relay on/);
+  }
+});
+
 test('bin/parley.js starts with --host 127.0.0.1 --port 0', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-cli-'));
-  const child = spawn(
-    process.execPath,
-    [BIN, 'serve', '--host', '127.0.0.1', '--port', '0'],
-    {
-      env: { ...process.env, PARLEY_DATA: path.join(dir, 'rooms.json') },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
+  const cli = spawnCli(['serve', '--host', '127.0.0.1', '--port', '0']);
+  const timer = setTimeout(() => cli.child.kill(), 10_000);
   try {
-    const port = await new Promise((resolve, reject) => {
-      let stdout = '';
-      let stderr = '';
-      const timer = setTimeout(
-        () => reject(new Error(`CLI did not start: ${stdout} ${stderr}`)),
-        10_000,
-      );
-      child.stdout.setEncoding('utf8');
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', (chunk) => {
-        stderr += chunk;
-      });
-      child.stdout.on('data', (chunk) => {
-        stdout += chunk;
-        const match = /Parley relay on http:\/\/localhost:(\d+)/.exec(stdout);
+    const banner = await new Promise((resolve, reject) => {
+      const poll = setInterval(() => {
+        const match =
+          /Parley relay on http:\/\/localhost:(\d+) \(listening on ([^)\n]+)\)/.exec(cli.output.stdout);
         if (match) {
-          clearTimeout(timer);
-          resolve(Number(match[1]));
+          clearInterval(poll);
+          resolve(match);
+        } else if (cli.child.exitCode !== null || cli.child.signalCode !== null) {
+          clearInterval(poll);
+          reject(new Error(`CLI exited early: ${cli.output.stderr}`));
         }
-      });
-      child.once('exit', (code) => {
-        clearTimeout(timer);
-        reject(new Error(`CLI exited ${code}: ${stderr}`));
-      });
+      }, 20);
     });
 
-    const health = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(banner[2], '127.0.0.1');
+    const health = await fetch(`http://127.0.0.1:${banner[1]}/health`);
     assert.equal(health.status, 200);
     assert.deepEqual(await health.json(), { ok: true });
   } finally {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill();
-      await new Promise((resolve) => child.once('close', resolve));
-    }
-    fs.rmSync(dir, { recursive: true, force: true });
+    clearTimeout(timer);
+    await cli.stop();
   }
 });

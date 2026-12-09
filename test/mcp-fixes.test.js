@@ -61,7 +61,7 @@ test('bridge.read advances the cursor to data.lastSeq when events is empty', asy
   assert.equal(events.at(-1).since, '42');
 });
 
-test('bridge.join with a stale cached token falls back to the explicit key', async () => {
+test('bridge.join with a stale cached token falls back to the bridge key', async () => {
   await withSessionFile(async (sessionFile) => {
     await writeFile(
       sessionFile,
@@ -87,14 +87,15 @@ test('bridge.join with a stale cached token falls back to the explicit key', asy
       return json(404, { error: 'not_found' });
     };
 
-    const bridge = createBridge({ url: RELAY_URL, fetchImpl, sessionFile, room: '', name: '' });
-    const result = await bridge.join({ code: 'ABC123', name: 'alice', key: 'good-key' });
-    assert.match(result, /Reconnected to room ABC123 as alice/);
+    const bridge = createBridge({ url: RELAY_URL, fetchImpl, sessionFile, room: '', name: '', key: 'good-key' });
+    const result = await bridge.join({ code: 'ABC123', name: 'alice' });
+    assert.match(result, /^Joined room ABC123 as alice/);
+    assert.match(result, /Call parley_room to see the board and recent messages\./);
     assert.deepEqual(requests.map((request) => request.token), ['stale-token', 'good-key']);
   });
 });
 
-test('bridge.join knocks again when the explicit key matches the stale cache', async () => {
+test('bridge.join knocks again when the bridge key matches the stale cache', async () => {
   await withSessionFile(async (sessionFile) => {
     await writeFile(
       sessionFile,
@@ -118,11 +119,27 @@ test('bridge.join knocks again when the explicit key matches the stale cache', a
       return json(404, { error: 'not_found' });
     };
 
-    const bridge = createBridge({ url: RELAY_URL, fetchImpl, sessionFile, room: '', name: '' });
-    const result = await bridge.join({ code: 'ABC123', name: 'alice', key: 'same-token' });
+    const bridge = createBridge({ url: RELAY_URL, fetchImpl, sessionFile, room: '', name: '', key: 'same-token' });
+    const result = await bridge.join({ code: 'ABC123', name: 'alice' });
     assert.match(result, /Join request sent for room ABC123 as alice, but you are NOT admitted yet\./);
     assert.deepEqual(requests.map((request) => request.token), ['same-token', null]);
   });
+});
+
+test('bridge.join explains that a used, expired or revoked key is no longer valid', async () => {
+  const fetchImpl = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/api/rooms/ABC123/join' && (init.method ?? 'GET') === 'POST') {
+      return json(400, { error: 'bad_token' });
+    }
+    return json(404, { error: 'not_found' });
+  };
+
+  const bridge = createBridge({ url: RELAY_URL, fetchImpl, sessionFile: null });
+  await assert.rejects(
+    () => bridge.join({ code: 'ABC123', name: 'alice' }),
+    /This key is no longer valid for room ABC123: the invite expired or was already used, or you were removed\./,
+  );
 });
 
 test('bridge.status returns the server redacted single-line status', async () => {

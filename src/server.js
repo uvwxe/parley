@@ -154,7 +154,8 @@ export function startServer({ port, dataFile, host } = {}) {
   server.listen(listenPort, listenHost, () => {
     const address = server.address();
     const actualPort = address && typeof address === 'object' ? address.port : listenPort;
-    console.log(`Parley relay on http://localhost:${actualPort}`);
+    const boundHost = address && typeof address === 'object' ? address.address : listenHost;
+    console.log(`Parley relay on http://localhost:${actualPort} (listening on ${boundHost})`);
   });
   return server;
 }
@@ -275,11 +276,20 @@ async function handleApi(req, res, store, url, parts, context) {
       // wait from the latest seq so the poll neither returns empty nor spins on its own wakeup.
       let waitSince = Math.max(sinceSeq, room.seq);
       while (!events.length && Date.now() < deadline && !controller.signal.aborted) {
-        await store.waitForEvents(code, waitSince, deadline - Date.now(), controller.signal, member.id);
+        const woke = await store.waitForEvents(
+          code,
+          waitSince,
+          deadline - Date.now(),
+          controller.signal,
+          member.id,
+        );
         // A member removed (or denied) during the wait gets nothing from it.
         store.auth(code, token);
         events = visible();
         waitSince = room.seq;
+        // An empty wake means this poll was aborted or displaced by a newer poll from the same
+        // member. Re-waiting would displace that poll in turn and spin until the deadline.
+        if (!woke.length) break;
       }
     }
     if (url.searchParams.get('ack') === '1' && room.seq > sinceSeq) {
@@ -638,13 +648,14 @@ async function handleMcp(req, res, context, url) {
   throw new ApiError(404, 'not_found');
 }
 
-// A session id is only honoured with the key that opened the session: a request that carries a
-// different key is treated as an unknown session (and served statelessly as its own member).
+// A session id is only honoured with the key that opened the session: a keyless request can only
+// use a session that was opened keyless, and anything else is an unknown session (a keyed request
+// is then served statelessly as its own member).
 function boundSession(sessions, sessionId, req, url) {
   const entry = sessions.get(sessionId);
   if (!entry) return undefined;
   const key = mcpKey(req, url);
-  if (!key) return entry;
+  if (!key) return entry.bridge.key ? undefined : entry;
   const left = crypto.createHash('sha256').update(key).digest();
   const right = crypto.createHash('sha256').update(entry.bridge.key || '').digest();
   return crypto.timingSafeEqual(left, right) ? entry : undefined;

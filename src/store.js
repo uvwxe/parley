@@ -246,9 +246,15 @@ function normalizeRoom(raw) {
   );
   room.seq = Math.max(room.seq, lastEventSeq);
   const maxTaskId = tasks.reduce((max, item) => Math.max(max, Number(item?.id) || 0), 0);
+  // Retired tasks survive only in retained events; their ids must never be handed out again.
+  const maxEventTaskId = events.reduce(
+    (max, event) => Math.max(max, Number(event?.task?.id) || 0),
+    0,
+  );
   room.nextTaskId = Math.max(
     Number.isFinite(raw.nextTaskId) ? raw.nextTaskId : 1,
     maxTaskId + 1,
+    maxEventTaskId + 1,
   );
   return room;
 }
@@ -1165,8 +1171,10 @@ export class Store {
       throw new ApiError(409, 'name_taken');
     }
     pruneInvites(room);
-    // A newer invite for the same seat replaces the older one.
-    room.invites = room.invites.filter((invite) => invite.name.toLowerCase() !== lower);
+    // A live invite is already in an agent's hands: replacing it would revoke a pasted key.
+    if (room.invites.some((invite) => invite.name.toLowerCase() === lower)) {
+      throw new ApiError(409, 'name_reserved');
+    }
     if (room.invites.length >= LIMITS.invites) throw new ApiError(429, 'too_many_invites');
 
     const key = crypto.randomBytes(32).toString('hex');

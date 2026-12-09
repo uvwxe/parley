@@ -111,6 +111,7 @@ const state = {
   me: null,
   room: null,
   members: new Map(),
+  seatNames: new Set(),
   people: new Map(),
   knocks: new Map(),
   tasks: new Map(),
@@ -131,6 +132,7 @@ let toastTimer = null;
 let connectSeat = null;
 let seatClient = "claude-code";
 let seatNameTouched = false;
+let seatGenerating = false;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -304,6 +306,7 @@ function errorMessage(error, fallback) {
     invite_name_mismatch: "That invite key belongs to a different seat name.",
     bad_token: "That key is invalid or has expired. Join again.",
     unknown_member: "That member is no longer in the room.",
+    member_not_found: "That member is no longer in the room.",
     forbidden: "Only the host can do that.",
     capacity: "Server is full right now.",
     payload_too_large: "That is too large to send.",
@@ -500,22 +503,38 @@ function closeConnectDialog() {
   if (connectDialog.open) connectDialog.close();
 }
 
-function agentName(suffix) {
-  const tail = `-${suffix}`;
-  const slug = String((state.me && state.me.name) || "")
+const SEAT_NAME_MAX = 40; // Matches src/store.js LIMITS.name: UTF-16 code units.
+
+function seatSlug() {
+  return String((state.me && state.me.name) || "")
     .trim()
     .toLowerCase()
     .replace(/\s+/g, "-")
     .replace(/[^\p{L}\p{N}-]+/gu, "")
     .replace(/-+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 40 - tail.length);
+    .replace(/^-+|-+$/g, "");
+}
+
+function truncateCodePoints(value, max) {
+  let out = "";
+  for (const char of Array.from(value)) {
+    if (out.length + char.length > max) break;
+    out += char;
+  }
+  return out;
+}
+
+// The client suffix and index stay intact; only the slug gives way to the limit.
+function seatNameFor(suffix, index = 1) {
+  const tail = `-${suffix}${index > 1 ? `-${index}` : ""}`;
+  const slug = truncateCodePoints(seatSlug(), SEAT_NAME_MAX - tail.length).replace(/-+$/, "");
   return `${slug || "agent"}${tail}`;
 }
 
 function seatNameTaken(name) {
   const lower = String(name || "").trim().toLowerCase();
   if (!lower) return true;
+  if (state.seatNames.has(lower)) return true;
   for (const member of state.members.values()) {
     if (String(member.name || "").trim().toLowerCase() === lower) return true;
   }
@@ -526,12 +545,12 @@ function seatNameTaken(name) {
 }
 
 function nextSeatName(client) {
-  const base = agentName((SEAT_CLIENTS[client] || SEAT_CLIENTS["claude-code"]).suffix);
+  const suffix = (SEAT_CLIENTS[client] || SEAT_CLIENTS["claude-code"]).suffix;
+  const base = seatNameFor(suffix);
   if (!seatNameTaken(base)) return base;
   let index = 2;
   for (;;) {
-    const tail = `-${index}`;
-    const candidate = `${base.slice(0, 40 - tail.length)}${tail}`;
+    const candidate = seatNameFor(suffix, index);
     if (!seatNameTaken(candidate)) return candidate;
     index += 1;
   }
@@ -634,9 +653,13 @@ function updateSetup() {
   }
 }
 
+function seatReadyHint() {
+  return connectSeat ? `Seat key ready for ${connectSeat.name}. It is shown once — copy the snippet now.` : "";
+}
+
 async function generateSeatKey() {
-  if (!state.active || !isAdmin()) return;
-  const name = seatName.value.trim();
+  if (!state.active || !isAdmin() || seatGenerating) return;
+  let name = seatName.value.trim();
   if (!name) {
     setFormError(seatError, "Add a name for the agent seat.");
     seatName.focus();
@@ -646,26 +669,58 @@ async function generateSeatKey() {
   setFormError(seatError, "");
   const code = state.code;
   const session = state.session;
+  const client = seatClient;
+  const auto = !seatNameTouched;
+  seatGenerating = true;
+  for (const button of seatClientButtons) button.disabled = true;
   const restore = withBusy(seatSubmit, "Generating…");
   try {
-    const invite = await roomRequest("/invites", {
-      method: "POST",
-      body: { name, client: seatClient },
-    });
+    let invite = null;
+    let lastError = null;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      try {
+        invite = await roomRequest("/invites", {
+          method: "POST",
+          body: { name, client },
+        });
+        break;
+      } catch (error) {
+        const reserved =
+          error.status === 409 &&
+          error.data &&
+          (error.data.error === "name_reserved" || error.data.error === "name_taken");
+        if (!reserved || !auto) throw error;
+        state.seatNames.add(name.toLowerCase());
+        name = nextSeatName(client);
+        lastError = error;
+      }
+    }
+    if (!invite) throw lastError || new Error("Could not find a free seat name.");
     if (!state.active || state.session !== session || state.code !== code || !connectDialog.open) return;
-    if (!invite || typeof invite.key !== "string" || !invite.key) {
+    if (seatClient !== client) {
+      seatHint.textContent = "";
+      return;
+    }
+    if (typeof invite.key !== "string" || !invite.key) {
       throw new Error("The relay returned an invalid invite key.");
     }
-    connectSeat = {
+    const seat = {
       key: invite.key,
       name: invite.name || name,
-      client: invite.client || seatClient,
+      client: invite.client || client,
     };
+    state.seatNames.add(seat.name.trim().toLowerCase());
+    connectSeat = seat;
+    if (auto) {
+      seatName.value = nextSeatName(client);
+      seatNameTouched = false;
+    }
     updateSetup();
-    seatHint.textContent = `Seat key ready for ${connectSeat.name}. It is shown once — copy the snippet now.`;
+    seatHint.textContent = seatReadyHint();
   } catch (error) {
     if (!state.active || state.session !== session || error.name === "AbortError" || !connectDialog.open) return;
-    connectSeat = null;
+    // A failed extra seat leaves the earlier seat's snippet on screen: keep naming it.
+    seatHint.textContent = seatReadyHint();
     updateSetup();
     setFormError(
       seatError,
@@ -674,23 +729,33 @@ async function generateSeatKey() {
         : errorMessage(error, "Could not create the seat key. Try again."),
     );
   } finally {
+    seatGenerating = false;
+    for (const button of seatClientButtons) button.disabled = false;
     restore();
   }
 }
 
 function openConnectDialog() {
-  connectSeat = null;
-  seatNameTouched = false;
-  seatClient = "claude-code";
   setFormError(connectError, "");
   setFormError(seatError, "");
-  seatHint.textContent = "";
+  if (connectSeat) {
+    seatClient = connectSeat.client;
+  } else if (!seatGenerating) {
+    seatClient = "claude-code";
+    seatNameTouched = false;
+  }
   renderConnectCode();
   renderSeatClients();
   renderSeatAccess();
   updateSetup();
   if (!connectDialog.open) connectDialog.showModal();
 
+  if (connectSeat) {
+    seatHint.textContent = seatReadyHint();
+    return;
+  }
+
+  seatHint.textContent = "";
   if (!isAdmin()) return;
   seatName.value = nextSeatName(seatClient);
   seatHint.textContent = "Generating a seat key…";
@@ -1585,6 +1650,7 @@ function leaveRoom() {
   state.me = null;
   state.room = null;
   state.members = new Map();
+  state.seatNames = new Set();
   state.people = new Map();
   state.knocks = new Map();
   state.tasks = new Map();
@@ -2424,6 +2490,8 @@ function bindEvents() {
       if (!seatNameTouched) seatName.value = nextSeatName(client);
       if (connectSeat && connectSeat.client !== client) {
         connectSeat = null;
+      }
+      if (!connectSeat) {
         seatHint.textContent = `Click Generate seat key to create a key for ${seatName.value.trim() || nextSeatName(client)}.`;
       }
       updateSetup();
@@ -2439,7 +2507,6 @@ function bindEvents() {
   });
   connectDialog.addEventListener("close", () => {
     if (connectDialog.open) return;
-    connectSeat = null;
     clearSetupSnippets();
     setFormError(connectError, "");
     setFormError(seatError, "");
