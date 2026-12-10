@@ -1,7 +1,12 @@
+import { renderRichText } from "./markdown.js";
+
 const MAX_FEED_ITEMS = 300;
+const MAX_LOG_EVENTS = 2000;
 const RECONNECT_DELAY_MS = 2000;
 const SNAPSHOT_INTERVAL_MS = 30000;
 const RECENT_ROOMS_KEY = "parley.recent";
+const ALERTS_KEY = "parley.alerts";
+const ALERT_WINDOW_MS = 2000;
 const MAX_RECENT_ROOMS = 8;
 const PRIORITY_RANK = { urgent: 0, high: 1, normal: 2, low: 3 };
 
@@ -55,6 +60,9 @@ const membersCount = document.getElementById("members-count");
 const statusForm = document.getElementById("status-form");
 const statusInput = document.getElementById("status-input");
 const statusClear = document.getElementById("status-clear");
+const myFilesForm = document.getElementById("my-files-form");
+const myFilesInput = document.getElementById("my-files-input");
+const myFilesClear = document.getElementById("my-files-clear");
 const feedFiltersEl = document.getElementById("feed-filters");
 const feedSearchInput = document.getElementById("feed-search");
 const exportMdButton = document.getElementById("export-md");
@@ -78,6 +86,7 @@ const taskTitle = document.getElementById("task-title");
 const taskDesc = document.getElementById("task-desc");
 const taskPriority = document.getElementById("task-priority");
 const taskBranch = document.getElementById("task-branch");
+const taskFilesInput = document.getElementById("task-files");
 const taskError = document.getElementById("task-error");
 const connectDialog = document.getElementById("connect-dialog");
 const connectClose = document.getElementById("connect-close");
@@ -91,6 +100,7 @@ const seatForm = document.getElementById("seat-form");
 const seatName = document.getElementById("seat-name");
 const seatSubmit = document.getElementById("seat-submit");
 const seatHint = document.getElementById("seat-hint");
+const seatSnippetName = document.getElementById("seat-snippet-name");
 const seatError = document.getElementById("seat-error");
 const seatClientButtons = [...document.querySelectorAll(".seat-client")];
 const snippetClaudeSection = document.getElementById("snippet-claude-section");
@@ -168,6 +178,8 @@ const state = {
   snapshotBusy: false,
   pending: null,
   expandedTasks: new Set(),
+  editingTaskId: null,
+  taskEditDrafts: new Map(),
   notingTaskId: null,
   noteDrafts: new Map(),
   decisionNoteDrafts: new Map(),
@@ -176,6 +188,8 @@ const state = {
   boardFilter: "all",
   boardSearch: "",
   alertsEnabled: false,
+  alertAt: 0,
+  alertPending: 0,
   mentionMatches: [],
   mentionIndex: 0,
   mentionRange: null,
@@ -349,8 +363,8 @@ function renderRecentRooms() {
     const forget = el("button", "btn btn-quiet btn-small recent-room-forget", "×");
     forget.type = "button";
     forget.dataset.recentForget = room.code;
-    forget.setAttribute("aria-label", `Forget room ${room.code}`);
-    forget.title = "Forget room";
+    forget.setAttribute("aria-label", `Remove ${room.code} from recent rooms`);
+    forget.title = "Remove from recent rooms";
     actions.append(reenter, forget);
     item.append(actions);
     fragment.append(item);
@@ -445,19 +459,21 @@ function errorMessage(error, fallback) {
     task_not_found: "That task no longer exists.",
     task_not_claimed: "Only a claimed or blocked task can be released.",
     task_not_done: "Only a completed task can be reopened.",
-    not_owner: "Only the task owner can do that.",
-    invalid_action: "That task action is not supported.",
+    not_owner: "Only the task owner or an admin can do that.",
+    invalid_action: "That action is not supported.",
+    nothing_to_update: "Nothing to update — change at least one field first.",
+    bad_path: "That link is not valid. Copy the room link again.",
     invalid_status: "That status is not valid.",
     status_too_long: "That status is too long.",
     invalid_repo: "Repo must start with https:// or git@.",
     repo_has_credentials: "That repo URL contains credentials. Remove the token from the URL.",
-    board_too_large: "The task board is full. Finish or clear some tasks first.",
+    board_too_large: "The room board is full. Finish or clear some tasks or decisions first.",
     too_many_tasks: "The task board is full. Finish or clear some tasks first.",
     too_many_invites: "Too many unused agent seats. Use one, or wait for one to expire.",
     invite_not_found: "That agent seat invite no longer exists or was already used.",
     name_reserved: "That name is reserved. Pick another name.",
     invite_name_mismatch: "That invite key belongs to a different seat name.",
-    invalid_file_path: "One of those file paths is not valid.",
+    invalid_file_path: "Use a repo-relative path without .. or a leading /.",
     invalid_files: "File claims must be a list of file paths.",
     too_many_files: "Too many files claimed at once.",
     invalid_question: "Add a valid decision question.",
@@ -470,7 +486,7 @@ function errorMessage(error, fallback) {
     already_resolved: "That decision has already been resolved.",
     invalid_choice: "Choose one of the listed options.",
     invalid_priority: "Priority must be low, normal, high, or urgent.",
-    invalid_branch: "That branch name is not valid.",
+    invalid_branch: "Branch names use letters, digits, . _ / - and cannot start with -.",
     bad_token: "That key is invalid or has expired. Join again.",
     unknown_member: "That member is no longer in the room.",
     member_not_found: "That member is no longer in the room.",
@@ -511,10 +527,31 @@ function withBusy(button, label) {
 function showToast(message) {
   toastEl.textContent = message;
   toastEl.hidden = false;
+  // Top layer keeps the toast above modal dialogs; fall back to the plain fixed element.
+  if (typeof toastEl.showPopover === "function") {
+    try {
+      if (!toastEl.matches(":popover-open")) toastEl.showPopover();
+    } catch {
+      // Popover support can be partial; the hidden toggle still shows the toast.
+    }
+  }
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
+    if (typeof toastEl.hidePopover === "function") {
+      try {
+        if (toastEl.matches(":popover-open")) toastEl.hidePopover();
+      } catch {
+        // Ignore a popover that is already closed.
+      }
+    }
     toastEl.hidden = true;
   }, 4000);
+}
+
+function syncAlertsButton() {
+  if (!alertsToggleButton) return;
+  alertsToggleButton.classList.toggle("is-active", state.alertsEnabled);
+  alertsToggleButton.setAttribute("aria-pressed", state.alertsEnabled ? "true" : "false");
 }
 
 function setConnection(mode) {
@@ -875,6 +912,9 @@ async function revokeInvite(name, button) {
       }
     }
     if (!inMembers) state.seatNames.delete(lower);
+    if (seatNameMatches(lower)) {
+      dropConnectSeat("That key was revoked — generate a new one.");
+    }
     renderActiveInvites();
     showToast(`Revoked seat invite for ${name}`);
     void refreshSnapshot(state.session);
@@ -901,6 +941,12 @@ function updateSetup() {
   renderConnectCode();
   const seat = connectSeat;
   const client = seat ? seat.client : null;
+  if (seatSnippetName) {
+    seatSnippetName.hidden = !seat;
+    seatSnippetName.textContent = seat
+      ? `Key for ${seat.name} · ${(SEAT_CLIENTS[client] && SEAT_CLIENTS[client].label) || client}`
+      : "";
+  }
   snippetClaudeSection.hidden = !seat || client !== "claude-code";
   snippetCodexSection.hidden = !seat || client !== "codex";
   if (snippetCursorSection) snippetCursorSection.hidden = !seat || client !== "cursor";
@@ -931,7 +977,47 @@ function updateSetup() {
 }
 
 function seatReadyHint() {
-  return connectSeat ? `Seat key ready for ${connectSeat.name}. It is shown once — copy the snippet now.` : "";
+  if (!connectSeat) return "";
+  if (connectSeat.joined) return `${connectSeat.name} joined — this key is now its credential`;
+  return `Seat key ready for ${connectSeat.name}. It is shown once — copy the snippet now.`;
+}
+
+function connectSeatExpired(seat) {
+  if (!seat || !seat.expiresAt) return false;
+  const expiresAt = Date.parse(seat.expiresAt);
+  return Number.isFinite(expiresAt) && expiresAt <= Date.now();
+}
+
+function seatNameMatches(name) {
+  if (!connectSeat) return false;
+  const left = String(connectSeat.name || "").trim().toLowerCase();
+  return Boolean(left) && left === String(name || "").trim().toLowerCase();
+}
+
+function dropConnectSeat(message) {
+  if (!connectSeat) return;
+  connectSeat = null;
+  updateSetup();
+  seatHint.textContent = message;
+}
+
+function syncConnectSeatState() {
+  if (!connectSeat) return "";
+  if (!connectSeat.joined) {
+    for (const member of state.members.values()) {
+      if (seatNameMatches(member.name)) {
+        connectSeat.joined = true;
+        seatHint.textContent = seatReadyHint();
+        break;
+      }
+    }
+  }
+  if (connectSeat.joined) return "";
+  if (connectSeatExpired(connectSeat)) {
+    dropConnectSeat("That key expired — generate a new one.");
+    return "That key expired — generate a new one.";
+  }
+  return "";
 }
 
 async function generateSeatKey() {
@@ -981,10 +1067,13 @@ async function generateSeatKey() {
     if (typeof invite.key !== "string" || !invite.key) {
       throw new Error("The relay returned an invalid invite key.");
     }
+    const seatExpiresAt =
+      invite.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
     const seat = {
       key: invite.key,
       name: invite.name || name,
       client: invite.client || client,
+      expiresAt: seatExpiresAt,
     };
     state.seatNames.add(seat.name.trim().toLowerCase());
     state.invites = [
@@ -992,7 +1081,7 @@ async function generateSeatKey() {
       {
         name: seat.name,
         client: seat.client,
-        expiresAt: invite.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        expiresAt: seatExpiresAt,
       },
     ];
     connectSeat = seat;
@@ -1025,6 +1114,7 @@ async function generateSeatKey() {
 function openConnectDialog() {
   setFormError(connectError, "");
   setFormError(seatError, "");
+  const seatNotice = syncConnectSeatState();
   if (connectSeat) {
     seatClient = connectSeat.client;
   } else if (!seatGenerating) {
@@ -1043,9 +1133,15 @@ function openConnectDialog() {
     return;
   }
 
-  seatHint.textContent = "";
-  if (!isAdmin()) return;
+  if (!isAdmin()) {
+    seatHint.textContent = seatNotice;
+    return;
+  }
   seatName.value = nextSeatName(seatClient);
+  if (seatNotice) {
+    seatHint.textContent = seatNotice;
+    return;
+  }
   seatHint.textContent = "Generating a seat key…";
   void generateSeatKey();
 }
@@ -1200,28 +1296,76 @@ function syncStatusForm() {
   statusForm.hidden = !state.me;
 }
 
+function syncMyFilesForm() {
+  if (!myFilesInput) return;
+  const files = state.me && Array.isArray(state.me.files) ? state.me.files : [];
+  if (document.activeElement !== myFilesInput) myFilesInput.value = files.join(", ");
+}
+
+function fileCollisionKey(rawPath) {
+  return typeof rawPath === "string" ? rawPath.trim().toLowerCase() : "";
+}
+
 function computeFileCollisions(members) {
   const holders = new Map();
   for (const member of members) {
     const files = Array.isArray(member.files) ? member.files : [];
     const seen = new Set();
     for (const rawPath of files) {
-      if (typeof rawPath !== "string") continue;
-      const filePath = rawPath.trim();
-      if (!filePath || seen.has(filePath)) continue;
-      seen.add(filePath);
-      if (!holders.has(filePath)) holders.set(filePath, []);
-      holders.get(filePath).push(member);
+      const key = fileCollisionKey(rawPath);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      let entry = holders.get(key);
+      if (!entry) {
+        entry = { path: rawPath.trim(), members: [] };
+        holders.set(key, entry);
+      }
+      entry.members.push(member);
     }
   }
   return holders;
 }
 
+function splitFileList(value) {
+  const seen = new Set();
+  const files = [];
+  for (const raw of String(value || "").split(/[\n,]+/)) {
+    const file = raw.trim();
+    const key = file.toLowerCase();
+    if (!file || seen.has(key)) continue;
+    seen.add(key);
+    files.push(file);
+  }
+  return files;
+}
+
+function showConflictToast(conflicts) {
+  if (!Array.isArray(conflicts) || !conflicts.length) return;
+  const names = [];
+  for (const conflict of conflicts) {
+    if (!conflict || !Array.isArray(conflict.holders)) continue;
+    for (const holder of conflict.holders) {
+      const name = typeof holder === "string"
+        ? (state.people.get(holder) || {}).name
+        : holder && holder.name;
+      if (name && !names.includes(name)) names.push(name);
+    }
+  }
+  showToast(`File overlap with ${names.join(", ") || "another member"} — coordinate before editing.`);
+}
+
+function canEditTask(task) {
+  if (!state.me) return false;
+  if (task.owner === null || task.owner === undefined) return true;
+  if (task.owner === state.me.id) return true;
+  return isAdmin();
+}
+
 function renderCollisionsBanner(holders) {
   if (!collisionsBanner) return;
   const conflicts = [];
-  for (const [filePath, list] of holders.entries()) {
-    if (list.length >= 2) conflicts.push({ filePath, list });
+  for (const entry of holders.values()) {
+    if (entry.members.length >= 2) conflicts.push({ filePath: entry.path, list: entry.members });
   }
   if (!conflicts.length) {
     collisionsBanner.hidden = true;
@@ -1255,6 +1399,7 @@ function renderMembers() {
   membersCount.textContent = String(members.length);
   membersList.replaceChildren();
   syncStatusForm();
+  syncMyFilesForm();
 
   if (!members.length) {
     membersList.append(el("li", "empty", "No members yet."));
@@ -1294,7 +1439,8 @@ function renderMembers() {
       const filesWrap = el("div", "member-files");
       for (const rawFile of files) {
         const filePath = rawFile.trim();
-        const conflict = (fileHolders.get(filePath) || []).length >= 2;
+        const entry = fileHolders.get(fileCollisionKey(filePath));
+        const conflict = Boolean(entry && entry.members.length >= 2);
         const pill = el("span", `file-pill${conflict ? " is-conflict" : ""}`, filePath);
         pill.title = conflict ? `${filePath} (overlapping claim)` : filePath;
         filesWrap.append(pill);
@@ -1306,10 +1452,14 @@ function renderMembers() {
       && member.id !== state.me.id
       && member.role !== "owner"
       && (isOwner() || (isAdmin() && member.role !== "admin"));
+    const canClearFiles = files.length > 0
+      && state.me
+      && member.id !== state.me.id
+      && isAdmin();
     const canToggleRole = isOwner()
       && member.kind === "human"
       && (member.role === "member" || member.role === "admin");
-    if (canRemove || canToggleRole) {
+    if (canRemove || canToggleRole || canClearFiles) {
       const actions = el("div", "member-actions");
       if (canRemove) {
         const remove = el("button", "btn btn-secondary btn-small member-remove", "Remove");
@@ -1334,6 +1484,14 @@ function renderMembers() {
           `${isRoleAdmin ? "Remove admin" : "Make admin"} for ${member.name || "member"}`,
         );
         actions.append(roleButton);
+      }
+      if (canClearFiles) {
+        const clearFiles = el("button", "btn btn-quiet btn-small member-files-clear", "Clear files");
+        clearFiles.type = "button";
+        clearFiles.dataset.memberId = String(member.id);
+        clearFiles.dataset.memberAction = "clear-files";
+        clearFiles.setAttribute("aria-label", `Clear file claims for ${member.name || "member"}`);
+        actions.append(clearFiles);
       }
       item.append(actions);
     }
@@ -1537,7 +1695,23 @@ function buildTaskCard(task) {
   noteToggle.dataset.noteToggle = key;
   noteToggle.setAttribute("aria-expanded", state.notingTaskId === key ? "true" : "false");
   actions.append(noteToggle);
+
+  const editable = canEditTask(task);
+  if (editable) {
+    const editToggle = el(
+      "button",
+      "btn btn-quiet btn-small task-edit-toggle",
+      state.editingTaskId === key ? "Close fields" : "Edit fields",
+    );
+    editToggle.type = "button";
+    editToggle.dataset.taskEdit = key;
+    editToggle.setAttribute("aria-expanded", state.editingTaskId === key ? "true" : "false");
+    editToggle.setAttribute("aria-label", `${state.editingTaskId === key ? "Close" : "Edit"} fields for task #${task.id}`);
+    actions.append(editToggle);
+  }
   card.append(actions);
+
+  if (editable && state.editingTaskId === key) card.append(buildTaskEditForm(task));
 
   if (state.notingTaskId === key) {
     const form = el("form", "task-note-form");
@@ -1559,6 +1733,55 @@ function buildTaskCard(task) {
   }
 
   return card;
+}
+
+function buildTaskEditForm(task) {
+  const key = String(task.id);
+  const draft = state.taskEditDrafts.get(key);
+  const form = el("form", "task-edit-form");
+  form.dataset.taskId = key;
+
+  const priority = el("select", "task-edit-priority");
+  priority.dataset.taskEditField = "priority";
+  priority.setAttribute("aria-label", `Priority for task #${task.id}`);
+  const currentPriority = draft ? draft.priority : (task.priority || "normal");
+  for (const value of ["normal", "high", "urgent", "low"]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = value;
+    if (value === currentPriority) option.selected = true;
+    priority.append(option);
+  }
+
+  const branch = el("input", "task-edit-branch");
+  branch.type = "text";
+  branch.maxLength = 120;
+  branch.value = draft ? draft.branch : (typeof task.branch === "string" ? task.branch : "");
+  branch.placeholder = "Branch (optional)";
+  branch.autocomplete = "off";
+  branch.spellcheck = false;
+  branch.dataset.taskEditField = "branch";
+  branch.setAttribute("aria-label", `Branch for task #${task.id}`);
+
+  const files = el("input", "task-edit-files");
+  files.type = "text";
+  files.maxLength = 2000;
+  files.value = draft
+    ? draft.files
+    : (Array.isArray(task.files) ? task.files.join(", ") : "");
+  files.placeholder = "Files, comma separated";
+  files.autocomplete = "off";
+  files.spellcheck = false;
+  files.dataset.taskEditField = "files";
+  files.setAttribute("aria-label", `Files for task #${task.id}`);
+
+  const save = el("button", "btn btn-primary btn-small", "Save");
+  save.type = "submit";
+  const cancel = el("button", "btn btn-quiet btn-small", "Cancel");
+  cancel.type = "button";
+  cancel.dataset.taskEditCancel = key;
+  form.append(priority, branch, files, save, cancel);
+  return form;
 }
 
 function taskButton(task, action, label) {
@@ -1623,6 +1846,15 @@ function renderTasks() {
     } catch {
       focusCaret = null;
     }
+  }
+  let focusEdit = null;
+  if (active && active.dataset && active.dataset.taskEditField) {
+    const form = active.closest("form.task-edit-form");
+    focusEdit = {
+      taskId: form ? form.dataset.taskId : "",
+      field: active.dataset.taskEditField,
+      caret: typeof active.selectionStart === "number" ? active.selectionStart : null,
+    };
   }
 
   const allTasks = [...state.tasks.values()].sort((a, b) => {
@@ -1691,130 +1923,29 @@ function renderTasks() {
       }
     }
   }
+
+  if (focusEdit && focusEdit.taskId) {
+    const form = taskGroups.querySelector(
+      `form.task-edit-form[data-task-id="${CSS.escape(focusEdit.taskId)}"]`,
+    );
+    const field = form
+      ? form.querySelector(`[data-task-edit-field="${focusEdit.field}"]`)
+      : null;
+    if (field) {
+      field.focus();
+      if (focusEdit.caret !== null) {
+        try {
+          field.setSelectionRange(focusEdit.caret, focusEdit.caret);
+        } catch {
+          // Selects have no selection range.
+        }
+      }
+    }
+  }
 }
 
 function hasTask(taskId) {
   return state.tasks.has(taskId) || state.tasks.has(String(taskId));
-}
-
-function trimTrailingUrlPunctuation(raw) {
-  let url = raw;
-  let trailing = "";
-  while (url.length > 8) {
-    const last = url[url.length - 1];
-    if (/[.,;:!?'"\]]/.test(last)) {
-      trailing = last + trailing;
-      url = url.slice(0, -1);
-      continue;
-    }
-    if (last === ")") {
-      const opens = (url.match(/\(/g) || []).length;
-      const closes = (url.match(/\)/g) || []).length;
-      if (closes > opens) {
-        trailing = last + trailing;
-        url = url.slice(0, -1);
-        continue;
-      }
-    }
-    break;
-  }
-  return { url, trailing };
-}
-
-function appendInlineRichText(parent, text, allowBold = true) {
-  if (!text) return;
-  const tokenRe = allowBold
-    ? /(`[^`\n]+`|\*\*[^*\n]+?\*\*|https?:\/\/[^\s<>"'`]+|#\d+\b)/g
-    : /(https?:\/\/[^\s<>"'`]+|#\d+\b)/g;
-  let lastIndex = 0;
-  let match;
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parent.append(document.createTextNode(text.slice(lastIndex, match.index)));
-    }
-    const token = match[0];
-    if (allowBold && token.startsWith("`") && token.endsWith("`")) {
-      parent.append(el("code", "inline-code", token.slice(1, -1)));
-    } else if (allowBold && token.startsWith("**") && token.endsWith("**") && token.length > 4) {
-      const strong = document.createElement("strong");
-      appendInlineRichText(strong, token.slice(2, -2), false);
-      parent.append(strong);
-    } else if (token.startsWith("http://") || token.startsWith("https://")) {
-      const { url, trailing } = trimTrailingUrlPunctuation(token);
-      let parsed = null;
-      try {
-        parsed = new URL(url);
-      } catch {
-        parsed = null;
-      }
-      if (parsed && (parsed.protocol === "https:" || parsed.protocol === "http:")) {
-        const link = el("a", "md-link", url);
-        link.href = parsed.href;
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        parent.append(link);
-        if (trailing) parent.append(document.createTextNode(trailing));
-      } else {
-        parent.append(document.createTextNode(token));
-      }
-    } else if (token.startsWith("#")) {
-      const prevChar = match.index > 0 ? text[match.index - 1] : "";
-      const taskId = Number(token.slice(1));
-      if ((!prevChar || !/[\w/&-]/i.test(prevChar)) && Number.isFinite(taskId) && hasTask(taskId)) {
-        const ref = el("button", "task-ref", `#${taskId}`);
-        ref.type = "button";
-        ref.dataset.jumpTask = String(taskId);
-        ref.setAttribute("aria-label", `Jump to task #${taskId}`);
-        parent.append(ref);
-      } else {
-        parent.append(document.createTextNode(token));
-      }
-    } else {
-      parent.append(document.createTextNode(token));
-    }
-    lastIndex = tokenRe.lastIndex;
-  }
-  if (lastIndex < text.length) {
-    parent.append(document.createTextNode(text.slice(lastIndex)));
-  }
-}
-
-function renderRichText(text) {
-  const fragment = document.createDocumentFragment();
-  const source = typeof text === "string" ? text : "";
-  if (!source) return fragment;
-
-  const fenceRe = /```([a-zA-Z0-9_.+-]*)[ \t]*\r?\n([\s\S]*?)```/g;
-  let lastIndex = 0;
-  let match;
-  while ((match = fenceRe.exec(source)) !== null) {
-    if (match.index > lastIndex) {
-      appendInlineRichText(fragment, source.slice(lastIndex, match.index));
-    }
-    const lang = match[1] ? match[1].trim() : "";
-    const codeText = match[2].replace(/\r?\n$/, "");
-    const wrap = el("div", "md-code-wrap");
-    const head = el("div", "md-code-head");
-    head.append(el("span", "md-code-lang", lang || "code"));
-    const copyBtn = el("button", "btn btn-quiet btn-small md-code-copy", "Copy");
-    copyBtn.type = "button";
-    copyBtn.setAttribute("aria-label", "Copy code block");
-    head.append(copyBtn);
-    wrap.append(head);
-
-    const pre = el("pre", "md-code-pre");
-    const code = document.createElement("code");
-    code.append(document.createTextNode(codeText));
-    pre.append(code);
-    wrap.append(pre);
-    fragment.append(wrap);
-    lastIndex = fenceRe.lastIndex;
-  }
-
-  if (lastIndex < source.length) {
-    appendInlineRichText(fragment, source.slice(lastIndex));
-  }
-  return fragment;
 }
 
 function jumpToTask(taskId) {
@@ -1867,19 +1998,24 @@ function renderDecisions() {
   const openDecisions = [...state.decisions.values()]
     .filter((d) => d && d.status === "open")
     .sort((a, b) => Number(a.id) - Number(b.id));
+  const closedDecisions = [...state.decisions.values()]
+    .filter((d) => d && d.status !== "open")
+    .sort((a, b) => Number(b.id) - Number(a.id));
 
   decisionsBar.replaceChildren();
-  if (!openDecisions.length) {
+  if (!openDecisions.length && !closedDecisions.length) {
     decisionsBar.hidden = true;
     return;
   }
 
   decisionsBar.hidden = false;
   const fragment = document.createDocumentFragment();
-  const header = el("div", "decisions-head");
-  header.append(el("span", "decisions-kicker", "Human approval needed"));
-  header.append(el("span", "count", String(openDecisions.length)));
-  fragment.append(header);
+  if (openDecisions.length) {
+    const header = el("div", "decisions-head");
+    header.append(el("span", "decisions-kicker", "Human approval needed"));
+    header.append(el("span", "count", String(openDecisions.length)));
+    fragment.append(header);
+  }
 
   const list = el("div", "decisions-list");
   const admin = isAdmin();
@@ -1930,6 +2066,11 @@ function renderDecisions() {
         btn.dataset.decisionChoice = String(opt);
         btns.append(btn);
       });
+      const cancelBtn = el("button", "btn btn-quiet btn-small decision-cancel", "Cancel decision");
+      cancelBtn.type = "button";
+      cancelBtn.dataset.cancelDecision = key;
+      cancelBtn.setAttribute("aria-label", `Cancel decision #${decision.id}`);
+      btns.append(cancelBtn);
       controls.append(btns);
       card.append(controls);
     } else {
@@ -1945,7 +2086,31 @@ function renderDecisions() {
 
     list.append(card);
   }
-  fragment.append(list);
+  if (openDecisions.length) fragment.append(list);
+
+  if (closedDecisions.length) {
+    const details = el("details", "decisions-resolved");
+    details.append(el("summary", null, `Resolved (${closedDecisions.length})`));
+    const ul = document.createElement("ul");
+    for (const decision of closedDecisions) {
+      const item = el("li", "decision-resolved-item");
+      item.append(el("span", "decision-resolved-question", decision.question || ""));
+      item.append(el("span", "decision-resolved-choice",
+        decision.status === "cancelled" ? "Cancelled" : (decision.choice || "Resolved")));
+      item.append(el("p", "decision-resolved-note", decision.note || ""));
+      const resolverId = decision.resolvedBy;
+      const resolver = resolverId !== null && resolverId !== undefined
+        ? state.people.get(resolverId)
+        : null;
+      const meta = [`#${decision.id}`, (resolver && resolver.name) || "host"];
+      const when = formatTime(decision.resolvedAt);
+      if (when) meta.push(when);
+      item.append(el("span", "decision-resolved-meta", meta.join(" · ")));
+      ul.append(item);
+    }
+    details.append(ul);
+    fragment.append(details);
+  }
   decisionsBar.append(fragment);
 
   if (focusId !== null) {
@@ -1993,6 +2158,36 @@ async function resolveDecision(decisionId, choice, button) {
       return;
     }
     showToast(errorMessage(error, "Could not resolve that decision."));
+  } finally {
+    if (button && button.isConnected) button.disabled = false;
+  }
+}
+
+async function cancelDecision(decisionId, button) {
+  if (!state.active || !isAdmin()) return;
+  if (button) button.disabled = true;
+  const key = String(decisionId);
+  const note = (state.decisionNoteDrafts.get(key) || "").trim();
+  try {
+    const body = { action: "cancel" };
+    if (note) body.note = note;
+    const data = await roomRequest(`/decisions/${encodeURIComponent(decisionId)}`, {
+      method: "POST",
+      body,
+    });
+    if (!state.active) return;
+    if (data && data.decision && data.decision.id !== undefined) {
+      state.decisions.set(data.decision.id, data.decision);
+    }
+    state.decisionNoteDrafts.delete(key);
+    renderDecisions();
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    showToast(errorMessage(error, "Could not cancel that decision."));
   } finally {
     if (button && button.isConnected) button.disabled = false;
   }
@@ -2087,7 +2282,7 @@ function buildMessageItem(event) {
   head.append(el("time", "msg-time", formatTime(event.ts)));
   card.append(head);
   const body = el("div", "msg-text");
-  body.append(renderRichText(typeof event.text === "string" ? event.text : ""));
+  body.append(renderRichText(typeof event.text === "string" ? event.text : "", { hasTask }));
   card.append(body);
   return card;
 }
@@ -2122,35 +2317,60 @@ function buildSystemItem(event) {
     }
   } else if (event.type === "files") {
     text.append(el("strong", null, name));
-    const rawFiles = Array.isArray(event.paths)
+    if (event.by !== null && event.by !== undefined && event.by !== event.from) {
+      const by = state.people.get(event.by);
+      text.append(document.createTextNode(" (by "));
+      text.append(el("strong", null, (by && by.name) || "an admin"));
+      text.append(document.createTextNode(")"));
+    }
+    const rawPaths = Array.isArray(event.paths)
       ? event.paths
       : (Array.isArray(event.files) ? event.files : []);
-    const files = rawFiles.filter((f) => typeof f === "string" && f.trim());
-    if (event.action === "clear" || (!files.length && event.action !== "release")) {
-      text.append(document.createTextNode(" cleared file claims"));
-    } else if (event.action === "release") {
-      text.append(document.createTextNode(files.length ? " updated file claims: " : " released all file claims"));
-      if (files.length) text.append(el("span", "event-status", files.join(", ")));
-    } else if (event.action === "set") {
-      text.append(document.createTextNode(" set active files: "));
-      text.append(el("span", "event-status", files.join(", ")));
+    let added = Array.isArray(event.added) ? event.added : null;
+    let removed = Array.isArray(event.removed) ? event.removed : null;
+    if (!added && !removed) {
+      // Older relays sent only the resulting claims; treat removals as the changed part.
+      const paths = rawPaths.filter((f) => typeof f === "string" && f.trim());
+      const isRemoval = event.action === "release" || event.action === "clear";
+      added = isRemoval ? [] : paths;
+      removed = isRemoval ? paths : [];
+    }
+    if (!added.length && !removed.length) {
+      text.append(document.createTextNode(" updated file claims"));
+    } else if (added.length && removed.length) {
+      text.append(document.createTextNode(" updated file claims: "));
+      text.append(el("span", "event-status", `+${added.join(", ")} · -${removed.join(", ")}`));
+    } else if (removed.length) {
+      text.append(document.createTextNode(" released files: "));
+      text.append(el("span", "event-status", removed.join(", ")));
     } else {
-      text.append(document.createTextNode(" claimed files: "));
-      text.append(el("span", "event-status", files.join(", ")));
+      text.append(document.createTextNode(event.action === "set" ? " set active files: " : " claimed files: "));
+      text.append(el("span", "event-status", added.join(", ")));
+    }
+    if (event.task !== null && event.task !== undefined) {
+      text.append(document.createTextNode(` (task #${event.task})`));
     }
   } else if (event.type === "decision") {
     const decision = event.decision || {};
     const dId = decision.id !== undefined ? `#${decision.id}` : "";
-    const resolved = event.action === "resolved" || decision.status === "resolved";
+    const action = event.action
+      || (decision.status === "open" ? "opened" : decision.status || "opened");
     text.append(el("strong", null, name));
-    if (resolved) {
-      text.append(document.createTextNode(` resolved decision ${dId}`));
-      if (decision.choice) {
+    if (action === "resolved" || action === "cancelled") {
+      text.append(document.createTextNode(
+        action === "resolved" ? ` resolved decision ${dId}` : ` cancelled decision ${dId}`,
+      ));
+      if (action === "resolved" && decision.choice) {
         text.append(document.createTextNode(": "));
         text.append(el("span", "event-status", decision.choice));
       }
       if (decision.question) {
         text.append(document.createTextNode(` (${decision.question})`));
+      }
+      const note = typeof decision.note === "string" ? decision.note.trim() : "";
+      if (note) {
+        text.append(document.createTextNode(" — note: "));
+        text.append(el("span", "event-status", note));
       }
     } else {
       text.append(document.createTextNode(` asked for a decision ${dId}: `));
@@ -2269,6 +2489,8 @@ function matchesFeedFilter(event) {
     event.task && `#${event.task.id}`,
     event.decision && event.decision.question,
     event.decision && event.decision.choice,
+    event.decision && event.decision.note,
+    event.decision && `#${event.decision.id}`,
     ...(Array.isArray(event.paths) ? event.paths : (Array.isArray(event.files) ? event.files : [])),
   ]
     .filter(Boolean)
@@ -2344,6 +2566,18 @@ function maybeAlertForEvent(event) {
   }
   if (!title) return;
 
+  const now = Date.now();
+  if (now - state.alertAt < ALERT_WINDOW_MS) {
+    state.alertPending += 1;
+    return;
+  }
+  if (state.alertPending) {
+    const folded = state.alertPending;
+    state.alertPending = 0;
+    title = `${folded} new while you were away · ${title}`;
+    if (!document.hidden) showToast(`${folded} new while you were away`);
+  }
+  state.alertAt = now;
   playAlertChime();
   if (document.hidden && "Notification" in window && Notification.permission === "granted") {
     try {
@@ -2377,7 +2611,10 @@ function appendFeedEvent(event) {
 function renderFeedFromLog() {
   feedEl.replaceChildren();
   const filtered = Boolean(state.feedFilter !== "all" || state.feedSearch.trim());
-  const matching = state.log.filter(matchesFeedFilter);
+  const searched = Boolean(state.feedSearch.trim());
+  const matches = state.log.filter(matchesFeedFilter);
+  // A search starts at the first match; a plain filter keeps the latest tail.
+  const matching = searched ? matches.slice(0, MAX_FEED_ITEMS) : matches.slice(-MAX_FEED_ITEMS);
   if (!matching.length) {
     feedEl.append(buildFeedEmpty(filtered && state.log.length > 0));
     state.belowCount = 0;
@@ -2390,7 +2627,13 @@ function renderFeedFromLog() {
     if (item) fragment.append(item);
   }
   feedEl.append(fragment);
-  scrollFeedToLatest();
+  if (searched) {
+    feedEl.scrollTop = 0;
+    state.belowCount = 0;
+    updateJumpLatest();
+  } else {
+    scrollFeedToLatest();
+  }
 }
 
 function exportRoomMarkdown() {
@@ -2422,7 +2665,12 @@ function exportRoomMarkdown() {
   if (decisions.length) {
     lines.push("## Decisions");
     for (const d of decisions) {
-      const outcome = d.status === "resolved" ? `Resolved: ${d.choice || ""}${d.note ? ` (${d.note})` : ""}` : "Open";
+      let outcome = "Open";
+      if (d.status === "resolved") {
+        outcome = `Resolved: ${d.choice || ""}${d.note ? ` (${d.note})` : ""}`;
+      } else if (d.status === "cancelled") {
+        outcome = `Cancelled${d.note ? ` (${d.note})` : ""}`;
+      }
       lines.push(`- #${d.id} [${outcome}] ${d.question || ""}`);
     }
     lines.push("");
@@ -2445,6 +2693,10 @@ function exportRoomMarkdown() {
   lines.push("");
 
   lines.push("## Feed");
+  const firstSeq = state.log.length ? Number(state.log[0].seq) : 0;
+  if (Number.isFinite(firstSeq) && firstSeq > 1) {
+    lines.push(`History starts at event #${firstSeq} (older events were trimmed by the relay).`);
+  }
   for (const ev of state.log) {
     const ts = formatTime(ev.ts) || "";
     const actor = ev.from !== null && ev.from !== undefined ? state.people.get(ev.from) : null;
@@ -2456,7 +2708,15 @@ function exportRoomMarkdown() {
     } else if (ev.type === "task" && ev.task) {
       lines.push(`- [${ts}] Task #${ev.task.id} ${ev.action || "updated"} by ${actorName}: ${ev.task.title || ""}`);
     } else if (ev.type === "decision" && ev.decision) {
-      lines.push(`- [${ts}] Decision #${ev.decision.id} (${ev.decision.status}) by ${actorName}: ${ev.decision.question || ""}`);
+      const status = ev.action === "cancelled"
+        ? "cancelled"
+        : (ev.decision.status || ev.action || "open");
+      const bits = [
+        `- [${ts}] Decision #${ev.decision.id} (${status}) by ${actorName}: ${ev.decision.question || ""}`,
+      ];
+      if (ev.decision.choice) bits.push(`chose ${ev.decision.choice}`);
+      if (ev.decision.note) bits.push(`note: ${ev.decision.note}`);
+      lines.push(bits.join(" — "));
     } else {
       lines.push(`- [${ts}] ${actorName} · ${ev.type || "event"}`);
     }
@@ -2475,7 +2735,7 @@ function exportRoomMarkdown() {
 
 function rememberEvent(event) {
   state.log.push(event);
-  if (state.log.length > MAX_FEED_ITEMS) state.log.shift();
+  if (state.log.length > MAX_LOG_EVENTS) state.log.splice(0, state.log.length - MAX_LOG_EVENTS);
 }
 
 function applyEvent(event, render) {
@@ -2494,6 +2754,15 @@ function applyEvent(event, render) {
     state.people.set(member.id, member);
     state.members.set(member.id, member);
     state.knocks.delete(member.id);
+    const joinedName = String(member.name || "").trim();
+    const joinedLower = joinedName.toLowerCase();
+    state.invites = state.invites.filter(
+      (inv) => String(inv.name || "").trim().toLowerCase() !== joinedLower,
+    );
+    if (joinedLower && seatNameMatches(joinedLower)) {
+      connectSeat.joined = true;
+      seatHint.textContent = seatReadyHint();
+    }
   } else if (event.type === "leave" && event.member && event.member.id) {
     state.members.delete(event.member.id);
     state.knocks.delete(event.member.id);
@@ -2566,6 +2835,9 @@ function applyEvent(event, render) {
     if (typeof event.inviteRevoked === "string" && event.inviteRevoked) {
       const lower = event.inviteRevoked.trim().toLowerCase();
       state.invites = state.invites.filter((inv) => String(inv.name || "").trim().toLowerCase() !== lower);
+      if (seatNameMatches(lower)) {
+        dropConnectSeat("That key was revoked — generate a new one.");
+      }
     }
   }
 
@@ -2590,6 +2862,7 @@ function applyEvent(event, render) {
     renderMembers();
     renderMentionOptions();
     renderKnocks();
+    renderActiveInvites();
   } else if (event.type === "leave") {
     renderMembers();
     renderMentionOptions();
@@ -2666,6 +2939,12 @@ function applySnapshot(snapshot) {
   state.decisions = decisions;
 
   state.invites = Array.isArray(snapshot.invites) ? snapshot.invites : [];
+  const admittedNames = new Set(
+    [...members.values()].map((member) => String(member.name || "").trim().toLowerCase()),
+  );
+  state.invites = state.invites.filter(
+    (invite) => !admittedNames.has(String(invite.name || "").trim().toLowerCase()),
+  );
 }
 
 async function pollLoop(session) {
@@ -2709,6 +2988,7 @@ async function refreshSnapshot(session) {
     renderTasks();
     renderDecisions();
     renderActiveInvites();
+    syncConnectSeatState();
   } catch (error) {
     if (!isCurrent(session) || error.name === "AbortError") return;
     handleFatalRoomError(error);
@@ -2785,6 +3065,10 @@ function leaveRoom() {
   closeShortcutsDialog();
   closeMentionAc();
   connectSeat = null;
+  if (seatSnippetName) {
+    seatSnippetName.hidden = true;
+    seatSnippetName.textContent = "";
+  }
   clearSetupSnippets();
   setFormError(connectError, "");
   setFormError(seatError, "");
@@ -2816,9 +3100,13 @@ function leaveRoom() {
   state.log = [];
   state.lastSeq = 0;
   state.expandedTasks = new Set();
+  state.editingTaskId = null;
+  state.taskEditDrafts = new Map();
   state.notingTaskId = null;
   state.noteDrafts = new Map();
   state.decisionNoteDrafts = new Map();
+  state.alertAt = 0;
+  state.alertPending = 0;
   state.feedFilter = "all";
   state.feedSearch = "";
   state.boardFilter = "all";
@@ -2842,6 +3130,7 @@ function leaveRoom() {
   }
   statusInput.value = "";
   statusClear.hidden = true;
+  if (myFilesInput) myFilesInput.value = "";
   knocksPanel.hidden = true;
   knocksList.replaceChildren();
   knocksCount.textContent = "0";
@@ -2934,6 +3223,7 @@ async function restoreSession(code, token, name) {
   } catch (error) {
     const fatal = error.status === 401 || error.status === 404 || error.status === 409;
     if (fatal) removeStore(tokenKey(code));
+    if (error.status === 401 || error.status === 404) removeRecentRoom(code);
     if (codeFromPath() === code) {
       let notice = "Could not reach the relay. Join again when you are back online.";
       if (error.status === 404) notice = "That room could not be found.";
@@ -3293,6 +3583,81 @@ async function handleStatusClear() {
   await saveStatus("", statusClear);
 }
 
+async function saveMyFiles(value, button) {
+  if (!state.active || !state.me) return;
+  const paths = splitFileList(value);
+  const clear = !paths.length;
+  if (clear && !(Array.isArray(state.me.files) && state.me.files.length)) return;
+  const restore = withBusy(button, "Saving…");
+  try {
+    const body = clear ? { action: "clear" } : { action: "set", paths };
+    const data = await roomRequest("/files", { method: "POST", body });
+    if (!state.active) return;
+    const member = data && data.member ? data.member : null;
+    const files = member && Array.isArray(member.files)
+      ? member.files
+      : (Array.isArray(data && data.files) ? data.files : []);
+    state.me = { ...state.me, files };
+    const existing = state.people.get(state.me.id) || state.me;
+    const updated = { ...existing, ...(member || {}), files };
+    state.people.set(state.me.id, updated);
+    if (state.members.has(state.me.id)) state.members.set(state.me.id, updated);
+    showConflictToast(data && data.conflicts);
+    renderMembers();
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    showToast(errorMessage(error, "Could not save your file claims."));
+  } finally {
+    restore();
+  }
+}
+
+async function clearMemberFiles(memberId, button) {
+  if (!state.active || !isAdmin()) return;
+  button.disabled = true;
+  try {
+    const data = await roomRequest("/files", {
+      method: "POST",
+      body: { action: "clear", member: String(memberId) },
+    });
+    if (!state.active) return;
+    const member = data && data.member ? data.member : null;
+    if (member && member.id !== undefined) {
+      state.people.set(member.id, member);
+      state.members.set(member.id, member);
+    } else {
+      let existing = state.members.get(memberId);
+      if (!existing) {
+        for (const candidate of state.members.values()) {
+          if (String(candidate.id) === String(memberId)) {
+            existing = candidate;
+            break;
+          }
+        }
+      }
+      if (existing) {
+        const updated = { ...existing, files: [] };
+        state.people.set(updated.id, updated);
+        state.members.set(updated.id, updated);
+      }
+    }
+    renderMembers();
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    showToast(errorMessage(error, "Could not clear those file claims."));
+  } finally {
+    if (button.isConnected) button.disabled = false;
+  }
+}
+
 async function handleTaskSubmit(event) {
   event.preventDefault();
   if (!state.active) return;
@@ -3301,6 +3666,7 @@ async function handleTaskSubmit(event) {
   const description = taskDesc.value.trim();
   const priority = taskPriority ? taskPriority.value : "normal";
   const branch = taskBranch ? taskBranch.value.trim() : "";
+  const files = splitFileList(taskFilesInput ? taskFilesInput.value : "");
   if (!title) {
     setFormError(taskError, "A task needs a title.");
     taskTitle.focus();
@@ -3312,15 +3678,18 @@ async function handleTaskSubmit(event) {
   taskDesc.disabled = true;
   if (taskPriority) taskPriority.disabled = true;
   if (taskBranch) taskBranch.disabled = true;
+  if (taskFilesInput) taskFilesInput.disabled = true;
   const restore = withBusy(taskForm.querySelector('button[type="submit"]'), "Adding…");
   try {
     const body = { title };
     if (description) body.description = description;
     if (priority) body.priority = priority;
     if (branch) body.branch = branch;
+    if (files.length) body.files = files;
     const data = await roomRequest("/tasks", { method: "POST", body });
     if (!state.active) return;
     if (data && data.task) state.tasks.set(data.task.id, data.task);
+    showConflictToast(data && data.conflicts);
     taskForm.reset();
     renderTasks();
   } catch (error) {
@@ -3335,6 +3704,7 @@ async function handleTaskSubmit(event) {
     taskDesc.disabled = false;
     if (taskPriority) taskPriority.disabled = false;
     if (taskBranch) taskBranch.disabled = false;
+    if (taskFilesInput) taskFilesInput.disabled = false;
     restore();
     if (state.active) taskTitle.focus();
   }
@@ -3360,6 +3730,7 @@ async function runTaskAction(taskId, action, button) {
     });
     if (!state.active) return;
     if (data && data.task) state.tasks.set(data.task.id, data.task);
+    showConflictToast(data && data.conflicts);
     renderTasks();
     focusTaskAction(taskId);
   } catch (error) {
@@ -3376,6 +3747,44 @@ async function runTaskAction(taskId, action, button) {
     showToast(errorMessage(error, "Could not update that task."));
   } finally {
     if (button.isConnected) button.disabled = false;
+  }
+}
+
+async function submitTaskEdit(form) {
+  if (!state.active) return;
+  const taskId = form.dataset.taskId;
+  if (!taskId) return;
+  const prioritySelect = form.querySelector("select.task-edit-priority");
+  const branchInput = form.querySelector("input.task-edit-branch");
+  const filesInput = form.querySelector("input.task-edit-files");
+  const body = {
+    action: "update",
+    priority: prioritySelect ? prioritySelect.value : "normal",
+    branch: branchInput ? branchInput.value.trim() : "",
+    files: splitFileList(filesInput ? filesInput.value : ""),
+  };
+  const restore = withBusy(form.querySelector('button[type="submit"]'), "Saving…");
+  try {
+    const data = await roomRequest(`/tasks/${encodeURIComponent(taskId)}`, {
+      method: "POST",
+      body,
+    });
+    if (!state.active) return;
+    if (data && data.task) state.tasks.set(data.task.id, data.task);
+    showConflictToast(data && data.conflicts);
+    state.taskEditDrafts.delete(String(taskId));
+    state.editingTaskId = null;
+    renderTasks();
+    focusTaskAction(taskId);
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    showToast(errorMessage(error, "Could not update that task."));
+  } finally {
+    restore();
   }
 }
 
@@ -3595,10 +4004,13 @@ function syncFeedFilterUI() {
 function closeMentionAc() {
   if (!mentionAc) return;
   mentionAc.hidden = true;
+  mentionAc.removeAttribute("aria-activedescendant");
   mentionAc.replaceChildren();
   state.mentionMatches = [];
   state.mentionIndex = 0;
   state.mentionRange = null;
+  messageEl.setAttribute("aria-expanded", "false");
+  messageEl.removeAttribute("aria-activedescendant");
 }
 
 function renderMentionAc() {
@@ -3611,6 +4023,7 @@ function renderMentionAc() {
   const fragment = document.createDocumentFragment();
   state.mentionMatches.forEach((member, index) => {
     const item = el("li", `mention-ac-item${index === state.mentionIndex ? " is-active" : ""}`);
+    item.id = `mention-ac-opt-${index}`;
     item.setAttribute("role", "option");
     item.setAttribute("aria-selected", index === state.mentionIndex ? "true" : "false");
     item.dataset.mentionIndex = String(index);
@@ -3621,6 +4034,19 @@ function renderMentionAc() {
     fragment.append(item);
   });
   mentionAc.replaceChildren(fragment);
+
+  const activeItem = mentionAc.children[state.mentionIndex];
+  if (activeItem) {
+    mentionAc.setAttribute("aria-activedescendant", activeItem.id);
+    messageEl.setAttribute("aria-activedescendant", activeItem.id);
+    messageEl.setAttribute("aria-expanded", "true");
+    const listRect = mentionAc.getBoundingClientRect();
+    const itemRect = activeItem.getBoundingClientRect();
+    if (itemRect.top < listRect.top) mentionAc.scrollTop -= listRect.top - itemRect.top;
+    else if (itemRect.bottom > listRect.bottom) {
+      mentionAc.scrollTop += itemRect.bottom - listRect.bottom;
+    }
+  }
 }
 
 function updateMentionAc() {
@@ -3756,6 +4182,18 @@ function bindEvents() {
     void handleStatusClear();
   });
 
+  if (myFilesForm) {
+    myFilesForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void saveMyFiles(myFilesInput ? myFilesInput.value : "", myFilesForm.querySelector('button[type="submit"]'));
+    });
+  }
+  if (myFilesClear) {
+    myFilesClear.addEventListener("click", () => {
+      void saveMyFiles("", myFilesClear);
+    });
+  }
+
   joinCode.addEventListener("input", () => {
     const clean = normalizeCode(joinCode.value);
     if (joinCode.value !== clean) joinCode.value = clean;
@@ -3777,6 +4215,7 @@ function bindEvents() {
     closeMentionAc();
   });
   messageEl.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (mentionAc && !mentionAc.hidden && state.mentionMatches.length) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -3791,8 +4230,7 @@ function bindEvents() {
         renderMentionAc();
         return;
       }
-      if ((event.key === "Enter" || event.key === "Tab")
-        && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+      if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey) {
         event.preventDefault();
         applyMentionChoice(state.mentionIndex);
         return;
@@ -3803,7 +4241,7 @@ function bindEvents() {
         return;
       }
     }
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+    if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       composer.requestSubmit();
     }
@@ -3843,8 +4281,8 @@ function bindEvents() {
   if (alertsToggleButton) {
     alertsToggleButton.addEventListener("click", () => {
       state.alertsEnabled = !state.alertsEnabled;
-      alertsToggleButton.classList.toggle("is-active", state.alertsEnabled);
-      alertsToggleButton.setAttribute("aria-pressed", state.alertsEnabled ? "true" : "false");
+      writeStore(ALERTS_KEY, state.alertsEnabled ? "1" : "0");
+      syncAlertsButton();
       if (state.alertsEnabled) {
         if ("Notification" in window && Notification.permission === "default") {
           void Notification.requestPermission().catch(() => {});
@@ -3852,6 +4290,7 @@ function bindEvents() {
         playAlertChime();
         showToast("Mention & decision alerts enabled");
       } else {
+        state.alertPending = 0;
         showToast("Alerts muted");
       }
     });
@@ -3892,6 +4331,11 @@ function bindEvents() {
     decisionsBar.addEventListener("click", (event) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
+      const cancelBtn = target.closest("button[data-cancel-decision]");
+      if (cancelBtn) {
+        void cancelDecision(cancelBtn.dataset.cancelDecision, cancelBtn);
+        return;
+      }
       const btn = target.closest("button[data-decision-id][data-decision-choice]");
       if (!btn) return;
       void resolveDecision(btn.dataset.decisionId, btn.dataset.decisionChoice, btn);
@@ -3955,6 +4399,25 @@ function bindEvents() {
       closeTaskNote(noteCancel.dataset.noteCancel);
       return;
     }
+    const editToggle = target.closest("button[data-task-edit]");
+    if (editToggle) {
+      const taskId = String(editToggle.dataset.taskEdit);
+      if (state.editingTaskId === taskId) {
+        state.editingTaskId = null;
+        state.taskEditDrafts.delete(taskId);
+      } else {
+        state.editingTaskId = taskId;
+      }
+      renderTasks();
+      return;
+    }
+    const editCancel = target.closest("button[data-task-edit-cancel]");
+    if (editCancel) {
+      state.taskEditDrafts.delete(String(editCancel.dataset.taskEditCancel));
+      state.editingTaskId = null;
+      renderTasks();
+      return;
+    }
 
     const button = target.closest("button[data-task-id]");
     if (!button) return;
@@ -3962,10 +4425,29 @@ function bindEvents() {
   });
   taskGroups.addEventListener("input", (event) => {
     const target = event.target;
-    if (!(target instanceof HTMLInputElement) || target.dataset.noteInput === undefined) return;
-    state.noteDrafts.set(target.dataset.noteInput, target.value);
+    if (!(target instanceof HTMLElement)) return;
+    if (target instanceof HTMLInputElement && target.dataset.noteInput !== undefined) {
+      state.noteDrafts.set(target.dataset.noteInput, target.value);
+      return;
+    }
+    const form = target.closest("form.task-edit-form");
+    if (!form) return;
+    const priority = form.querySelector("select.task-edit-priority");
+    const branch = form.querySelector("input.task-edit-branch");
+    const files = form.querySelector("input.task-edit-files");
+    state.taskEditDrafts.set(form.dataset.taskId, {
+      priority: priority ? priority.value : "normal",
+      branch: branch ? branch.value : "",
+      files: files ? files.value : "",
+    });
   });
   taskGroups.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (form instanceof HTMLElement && form.classList.contains("task-edit-form")) {
+      event.preventDefault();
+      void submitTaskEdit(form);
+      return;
+    }
     void handleTaskNoteSubmit(event);
   });
 
@@ -3974,6 +4456,10 @@ function bindEvents() {
     if (!(target instanceof Element)) return;
     const button = target.closest("button[data-member-id]");
     if (!button) return;
+    if (button.dataset.memberAction === "clear-files") {
+      void clearMemberFiles(button.dataset.memberId, button);
+      return;
+    }
     void runMemberAction(button.dataset.memberId, button.dataset.memberAction, button);
   });
 
@@ -4168,6 +4654,8 @@ function bindEvents() {
 
 function init() {
   bindEvents();
+  state.alertsEnabled = readStore(ALERTS_KEY) === "1";
+  syncAlertsButton();
   insecureBanner.hidden = !(
     location.protocol === "http:"
     && location.hostname !== "localhost"

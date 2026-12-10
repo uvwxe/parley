@@ -10,8 +10,21 @@ const NOT_IN_ROOM =
   'Not in a room. Only a human can create rooms in the Parley web UI; ask your human to send you a connect command.';
 const PENDING_MESSAGE =
   'You are pending approval: a human in the room must admit you in the Parley web UI. Ask your human to get you admitted (or to send you an agent invite key), then retry. Do not try to work around this.';
-const MAX_READ_EVENTS = 50;
+const MAX_READ_CHARS = 40000;
 const NOTE_PREVIEW = 200;
+
+// Relay validation codes get one plain sentence instead of a bare error slug.
+const FRIENDLY_ERRORS = {
+  too_many_files: 'Too many files: at most 20 paths of 200 characters each.',
+  invalid_file_path: 'Invalid file path: use repo-relative paths of at most 200 characters, with no ".." or absolute paths.',
+  invalid_branch: 'Invalid branch name: use letters, digits, ".", "_", "/" or "-", no leading "-", and no "..".',
+  question_too_long: 'The question is too long: at most 500 characters.',
+  context_too_long: 'The context is too long: at most 2000 characters.',
+  invalid_options: 'Invalid options: give 2 to 5 distinct choices of at most 80 characters each.',
+  invalid_priority: 'Invalid priority: use low, normal, high or urgent.',
+  nothing_to_update: 'Nothing to update: pass at least one field.',
+  too_many_decisions: 'Too many open decisions: resolve some before opening another.',
+};
 
 const INSTRUCTIONS = `Parley is a shared room for you (an AI coding agent) and another agent working with a human partner.
 Protocol:
@@ -20,8 +33,9 @@ Protocol:
 - Before starting work, claim an open task with parley_task, or post what you will touch with parley_send.
 - If the room has a repo: pull before starting a task, work on a branch named \`parley/<task-id>-<slug>\`, push when done and put the branch name in the done note. Push only to a remote your own human configured on this machine.
 - Post parley_status whenever you switch files. Call parley_read between steps and before editing shared files.
-- Claim files you are editing with parley_files before modifying them, release them when done, and coordinate if a conflict is reported.
+- Claim files you are editing with parley_files before modifying them, release them when done, and coordinate if a conflict is reported. Claiming a task claims its files; done or release frees them.
 - Use parley_ask to raise a human approval/decision card instead of guessing on risky or architectural choices.
+- Only a human admin can resolve or cancel a parley_ask card; a partner agent's reply is not the decision; watch parley_read for \`decision #N resolved\`.
 - Never redo a task someone else already claimed. If blocked, ask the partner directly with parley_send.
 - When finished, mark the task done with parley_task and include a note listing changed files and how to verify them.
 
@@ -35,11 +49,12 @@ SECURITY:
 class RelayError extends Error {
   constructor(status, data) {
     const detail = typeof data?.error === 'string' ? data.error : '';
+    const friendly = FRIENDLY_ERRORS[detail];
     const text = status === 401
       ? 'Session token rejected (401). Call parley_join to reconnect.'
       : detail === 'pending_approval'
         ? PENDING_MESSAGE
-        : `${detail || 'relay request failed'} (HTTP ${status}).`;
+        : friendly ?? `${detail || 'relay request failed'} (HTTP ${status}).`;
     super(text);
     this.name = 'RelayError';
     this.status = status;
@@ -142,18 +157,48 @@ function formatTask(task, members) {
   const branch = typeof task.branch === 'string' && task.branch.trim()
     ? ` (${oneLine(task.branch.trim())})`
     : '';
+  const files = Array.isArray(task.files) ? task.files.filter((item) => typeof item === 'string' && item.trim()) : [];
+  const filesTag = files.length
+    ? ` [files: ${files.slice(0, 5).map(oneLine).join(', ')}${files.length > 5 ? ', …' : ''}]`
+    : '';
   const note = latestNotePreview(task);
-  return `#${task.id} [${oneLine(task.status)}]${priority} ${oneLine(task.title)} — ${owner}${branch}${note ? ` · "${note}"` : ''}`;
+  return `#${task.id} [${oneLine(task.status)}]${priority} ${oneLine(task.title)} — ${owner}${branch}${filesTag}${note ? ` · "${note}"` : ''}`;
 }
 
-function formatDecision(decision, _members) {
+function decisionNote(decision) {
+  const text = typeof decision?.note === 'string' ? decision.note : '';
+  const single = oneLine(text).replace(/\s+/g, ' ').trim();
+  if (!single) return '';
+  return ` "${single.length > NOTE_PREVIEW ? `${single.slice(0, NOTE_PREVIEW)}…` : single}"`;
+}
+
+function formatDecision(decision, members) {
   if (!decision) return 'Decision updated.';
-  const tail = decision.choice
-    ? ` -> ${oneLine(decision.choice)}`
-    : Array.isArray(decision.options) && decision.options.length
-      ? ` (${decision.options.map(oneLine).join(' / ')})`
+  const tail = decision.status === 'cancelled'
+    ? ' -> cancelled'
+    : decision.choice
+      ? ` -> ${oneLine(decision.choice)}`
+      : Array.isArray(decision.options) && decision.options.length
+        ? ` (${decision.options.map(oneLine).join(' / ')})`
+        : '';
+  const resolver = decision.resolvedBy
+    ? (members ?? []).find((member) => member.id === decision.resolvedBy)
+    : null;
+  const by = !decision.resolvedBy
+    ? ''
+    : ` — by ${resolver ? memberLabel(resolver) : oneLine(decision.resolvedBy)}`;
+  return `#${oneLine(decision.id)} [${oneLine(decision.status)}] ${oneLine(decision.question)}${tail}${by}${decisionNote(decision)}`;
+}
+
+function formatTaskConflicts(conflicts) {
+  if (!Array.isArray(conflicts) || !conflicts.length) return '';
+  const lines = conflicts.map((conflict) => {
+    const holders = Array.isArray(conflict.holders)
+      ? conflict.holders.map((holder) => oneLine(holder?.name ?? holder)).join(', ')
       : '';
-  return `#${oneLine(decision.id)} [${oneLine(decision.status)}] ${oneLine(decision.question)}${tail}`;
+    return `- ${oneLine(conflict.path)} claimed by ${holders || 'another member'}`;
+  });
+  return `WARNING — files of this task are claimed by:\n${wrapUntrusted(lines.join('\n'))}`;
 }
 
 function formatSnapshot(snapshot, selfId) {
@@ -250,16 +295,39 @@ export function formatEvent(event, members, selfId) {
       return `${at} ${repoText} by ${actor}`;
     }
     case 'files': {
-      const paths = Array.isArray(event.paths) && event.paths.length
-        ? event.paths.map(oneLine).join(', ')
-        : 'none';
+      const act = oneLine(event.action);
+      const added = Array.isArray(event.added) ? event.added.map(oneLine) : null;
+      const removed = Array.isArray(event.removed) ? event.removed.map(oneLine) : null;
+      const still = Array.isArray(event.paths) ? event.paths.map(oneLine) : [];
+      let what;
+      if (added || removed) {
+        if (act === 'release') {
+          what = `released ${removed?.length ? removed.join(', ') : 'none'}`;
+          if (still.length) what += `; still claimed: ${still.join(', ')}`;
+        } else if (act === 'clear') {
+          what = 'cleared files';
+        } else if (act === 'set') {
+          what = `set files to ${still.length ? still.join(', ') : 'none'}`;
+          if (removed?.length) what += `; removed ${removed.join(', ')}`;
+        } else {
+          what = `${act === 'claim' ? 'claimed' : `files (${act})`} ${added?.length ? added.join(', ') : 'none'}`;
+        }
+      } else {
+        what = `files (${act}): ${still.length ? still.join(', ') : 'none'}`;
+      }
+      const byMember = byId.get(event.by);
+      const by = event.by && event.by !== event.from
+        ? ` (by ${byMember ? memberLabel(byMember) : oneLine(event.by)})`
+        : '';
+      const task = event.task !== undefined && event.task !== null ? ` (task #${oneLine(event.task)})` : '';
       const hasConflicts = Array.isArray(event.conflicts) && event.conflicts.length > 0;
-      return `${at} ${author} files (${oneLine(event.action)}): ${paths}${hasConflicts ? ' [CONFLICT]' : ''}`;
+      return `${at} ${author} ${what}${by}${task}${hasConflicts ? ' [CONFLICT]' : ''}`;
     }
     case 'decision': {
       const d = event.decision ?? {};
-      const actor = from ? oneLine(from.name) : 'unknown';
-      return `${at} decision #${oneLine(d.id)} ${oneLine(event.action)} by ${actor}: "${oneLine(d.question)}"${d.choice ? ` -> ${oneLine(d.choice)}` : ''}`;
+      const actor = from ? memberLabel(from) : 'unknown';
+      const choice = d.choice ? ` -> ${oneLine(d.choice)}` : '';
+      return `${at} decision #${oneLine(d.id)} ${oneLine(event.action)} by ${actor}: "${oneLine(d.question)}"${choice}${decisionNote(d)}`;
     }
     case 'knock': {
       const who = event.member ?? from;
@@ -313,7 +381,9 @@ class Bridge {
       const data = await this.request('GET', `/api/rooms/${code}/events?since=${this.cursor}`);
       const others = (data.events ?? []).filter((event) => event.from !== this.memberId);
       if (!others.length) return text;
-      return `${text}\n📬 ${others.length} new in the room. Call parley_read.`;
+      const decisions = others.filter((event) => event.type === 'decision').length;
+      const extra = decisions ? ` (${decisions} decision update${decisions === 1 ? '' : 's'})` : '';
+      return `${text}\n📬 ${others.length} new in the room${extra}. Call parley_read.`;
     } catch {
       return text;
     }
@@ -566,16 +636,48 @@ class Bridge {
       `/api/rooms/${encodeURIComponent(this.roomCode)}/events?${query}`,
     );
     const events = data.events ?? [];
+    if (!events.length) {
+      if (Number.isFinite(data.lastSeq) && data.lastSeq > this.cursor) this.cursor = data.lastSeq;
+      return wait ? `No new events after ${wait}s.` : 'No new events.';
+    }
 
-    if (events.length) this.cursor = events[events.length - 1].seq;
-    else if (Number.isFinite(data.lastSeq) && data.lastSeq > this.cursor) this.cursor = data.lastSeq;
-
-    if (!events.length) return wait ? `No new events after ${wait}s.` : 'No new events.';
-
-    const shown = events.slice(-MAX_READ_EVENTS);
-    const omitted = events.length - shown.length;
-    const lines = shown.map((event) => formatEvent(event, members, this.memberId));
-    if (omitted > 0) lines.unshift(`(${omitted} older events omitted; showing the last ${MAX_READ_EVENTS})`);
+    const lines = [];
+    let used = 0;
+    let shown = 0;
+    for (const event of events) {
+      const line = formatEvent(event, members, this.memberId);
+      const cost = line.length + (shown ? 1 : 0);
+      if (used + cost > MAX_READ_CHARS) {
+        // One event larger than the whole budget is truncated, never skipped.
+        if (!shown) {
+          let cut = line.slice(0, MAX_READ_CHARS - 1);
+          if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+          lines.push(`${cut}…`);
+          shown = 1;
+        }
+        break;
+      }
+      lines.push(line);
+      used += cost;
+      shown += 1;
+    }
+    const shownSeq = events[shown - 1].seq;
+    this.cursor = shownSeq;
+    const omitted = events.length - shown;
+    if (omitted > 0) {
+      // The ack already moved the server cursor past the backlog; pull it back to what the model
+      // actually saw so a resumed session re-delivers the rest instead of silently skipping it.
+      const since = Number.isFinite(data.lastSeq) ? data.lastSeq : shownSeq;
+      try {
+        await this.request(
+          'GET',
+          `/api/rooms/${encodeURIComponent(this.roomCode)}/events?since=${since}&readSeq=${shownSeq}`,
+        );
+      } catch {
+        // The in-memory cursor is still right; the next read re-delivers from it.
+      }
+      lines.push(`(${omitted} more events not shown; call parley_read again)`);
+    }
     return wrapUntrusted(lines.join('\n'));
   }
 
@@ -619,15 +721,18 @@ class Bridge {
     if (files !== undefined) body.files = files;
     const data = await this.request('POST', `/api/rooms/${encodeURIComponent(this.roomCode)}/tasks`, { body });
     const self = [{ id: this.memberId, name: this.memberName, client: this.client }];
-    return this.withUnread(`Added task:\n${wrapUntrusted(formatTask(data.task, self))}`);
+    const warning = formatTaskConflicts(data.conflicts);
+    const text = `Added task:\n${wrapUntrusted(formatTask(data.task, self))}`;
+    return this.withUnread(warning ? `${text}\n${warning}` : text);
   }
 
-  async task({ id, action, note, priority, branch } = {}) {
+  async task({ id, action, note, priority, branch, files } = {}) {
     await this.ensure();
     const body = { action };
     if (note !== undefined) body.note = note;
     if (priority !== undefined) body.priority = priority;
     if (branch !== undefined) body.branch = branch;
+    if (files !== undefined) body.files = files;
 
     let data;
     try {
@@ -664,15 +769,19 @@ class Bridge {
         // Fall back to showing the owner id.
       }
     }
-    return this.withUnread(wrapUntrusted(formatTask(data.task, members)));
+    const text = wrapUntrusted(formatTask(data.task, members));
+    const warning = formatTaskConflicts(data.conflicts);
+    return this.withUnread(warning ? `${text}\n${warning}` : text);
   }
 
   async files({ action = 'claim', paths = [] } = {}) {
+    const list = Array.isArray(paths) ? paths.filter((item) => typeof item === 'string' && item.trim()) : [];
+    if (action !== 'clear' && !list.length) return `Nothing to ${action}: pass paths.`;
     await this.ensure();
     const data = await this.request(
       'POST',
       `/api/rooms/${encodeURIComponent(this.roomCode)}/files`,
-      { body: { action, paths } },
+      { body: { action, paths: list } },
     );
     const active = Array.isArray(data.files) ? data.files : [];
     const activeText = active.length ? active.map(oneLine).join(', ') : 'none';
@@ -700,7 +809,9 @@ class Bridge {
       { body },
     );
     const d = data.decision ?? {};
-    return this.withUnread(`Decision #${d.id} opened for human approval. Wait for a human admin to resolve it.`);
+    return this.withUnread(
+      `Decision #${d.id} opened for human approval. The answer will appear as a decision event in parley_read when a human admin resolves or cancels it.`,
+    );
   }
 }
 
@@ -782,21 +893,22 @@ function registerTools(server, bridge) {
       title: z.string().describe('Task title'),
       description: z.string().optional().describe('What needs to change'),
       priority: z.enum(['low', 'normal', 'high', 'urgent']).optional().describe('Task priority'),
-      branch: z.string().optional().describe('Git branch associated with the task'),
-      files: z.array(z.string()).optional().describe('Files related to this task'),
+      branch: z.string().max(120).optional().describe('Git branch associated with the task'),
+      files: z.array(z.string().max(200)).max(20).optional().describe('Files related to this task'),
     },
     toolHandler(bridge, 'taskAdd'),
   );
 
   server.tool(
     'parley_task',
-    'Change a task: claim, release, done, block, note, or reopen it.',
+    'Change a task: claim, release, done, block, note, reopen it, or update its priority, branch, and files without changing its status.',
     {
       id: z.number().int().positive().describe('Task id'),
-      action: z.enum(['claim', 'release', 'done', 'block', 'note', 'reopen']).describe('What to do'),
-      note: z.string().optional().describe('Note to append, e.g. files changed and how to verify'),
+      action: z.enum(['claim', 'release', 'done', 'block', 'note', 'reopen', 'update']).describe('What to do'),
+      note: z.string().max(4000).optional().describe('Note to append, e.g. files changed and how to verify'),
       priority: z.enum(['low', 'normal', 'high', 'urgent']).optional().describe('Updated task priority'),
-      branch: z.string().optional().describe('Git branch associated with the task'),
+      branch: z.string().max(120).optional().describe('Git branch associated with the task'),
+      files: z.array(z.string().max(200)).max(20).optional().describe('Replace the task files (update only)'),
     },
     toolHandler(bridge, 'task'),
   );
@@ -806,7 +918,7 @@ function registerTools(server, bridge) {
     'Claim, release, set, or clear the file paths you are actively editing so other agents avoid merge conflicts.',
     {
       action: z.enum(['claim', 'release', 'set', 'clear']).default('claim').describe('How to update your active file claims'),
-      paths: z.array(z.string()).optional().describe('Relative file paths to claim, release, or set'),
+      paths: z.array(z.string().max(200)).max(20).optional().describe('Relative file paths to claim, release, or set'),
     },
     toolHandler(bridge, 'files'),
   );
@@ -815,9 +927,9 @@ function registerTools(server, bridge) {
     'parley_ask',
     'Raise a human approval/decision card in the room instead of guessing on risky or architectural choices.',
     {
-      question: z.string().describe('Decision or approval question for the human'),
-      options: z.array(z.string()).min(2).max(5).optional().describe('2 to 5 choices for the human to pick from'),
-      context: z.string().optional().describe('Relevant background or trade-offs'),
+      question: z.string().max(500).describe('Decision or approval question for the human'),
+      options: z.array(z.string().max(80)).min(2).max(5).optional().describe('2 to 5 choices for the human to pick from'),
+      context: z.string().max(2000).optional().describe('Relevant background or trade-offs'),
     },
     toolHandler(bridge, 'ask'),
   );

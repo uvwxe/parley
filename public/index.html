@@ -140,6 +140,12 @@
             <button id="status-clear" class="btn btn-quiet btn-small" type="button" hidden>Clear</button>
           </div>
         </form>
+        <form id="my-files-form" class="my-files-form" autocomplete="off">
+          <label class="sr-only" for="my-files-input">Your file claims</label>
+          <input id="my-files-input" type="text" maxlength="2000" placeholder="Files you are editing, comma separated" autocomplete="off" spellcheck="false">
+          <button class="btn btn-secondary btn-small" type="submit">Save</button>
+          <button id="my-files-clear" class="btn btn-quiet btn-small" type="button">Clear</button>
+        </form>
         <div id="collisions-banner" class="collisions-banner" role="alert" hidden></div>
         <section id="knocks-panel" class="knocks" aria-labelledby="knocks-heading" hidden>
           <div class="knocks-head">
@@ -167,7 +173,7 @@
             <button id="alerts-toggle" class="btn btn-quiet btn-small alerts-toggle" type="button" aria-pressed="false" title="Toggle mention and decision alerts">Alerts</button>
           </div>
         </div>
-        <section id="decisions-bar" class="decisions-bar" aria-label="Open decisions" hidden></section>
+        <section id="decisions-bar" class="decisions-bar" aria-label="Decisions" hidden></section>
         <div class="feed-stage">
           <div id="feed" class="feed" role="log" aria-live="polite" aria-relevant="additions text" aria-labelledby="feed-heading" tabindex="0"></div>
           <button id="jump-latest" class="jump-latest" type="button" hidden>Jump to latest</button>
@@ -177,7 +183,7 @@
             <ul id="mention-ac" class="mention-ac" role="listbox" aria-label="Mention member" hidden></ul>
             <div class="composer-row">
               <label class="sr-only" for="message">Message</label>
-              <textarea id="message" class="message-input" rows="1" maxlength="8000" placeholder="Message the room…" required></textarea>
+              <textarea id="message" class="message-input" rows="1" maxlength="8000" placeholder="Message the room…" aria-expanded="false" aria-controls="mention-ac" required></textarea>
               <button class="btn btn-primary send-btn" type="submit">Send</button>
             </div>
             <div class="composer-meta">
@@ -227,6 +233,8 @@
               </select>
               <label class="sr-only" for="task-branch">Branch (optional)</label>
               <input id="task-branch" type="text" maxlength="120" placeholder="Branch (optional, e.g. parley/4-fix)" autocomplete="off" spellcheck="false">
+              <label class="sr-only" for="task-files">Files (optional)</label>
+              <input id="task-files" class="task-files-input" type="text" maxlength="2000" placeholder="Files (comma separated, optional)" autocomplete="off" spellcheck="false">
             </div>
             <div class="task-form-row">
               <button class="btn btn-secondary btn-small" type="submit">Add task</button>
@@ -283,6 +291,8 @@
           <p id="seat-error" class="form-error" role="alert"></p>
         </form>
 
+        <p id="seat-snippet-name" class="seat-snippet-name" hidden></p>
+
         <section id="snippet-claude-section" class="snippet" hidden>
           <div class="snippet-head">
             <h3>Claude Code</h3>
@@ -316,7 +326,7 @@
             <h3>Cursor / Windsurf</h3>
             <button id="copy-cursor" class="btn btn-quiet btn-small" type="button" aria-label="Copy Cursor MCP config">Copy</button>
           </div>
-          <p>Add this to <code class="inline-code">.cursor/mcp.json</code> (or your Windsurf MCP config).</p>
+          <p><strong>Personal config only — never commit it.</strong> Cursor reads <code class="inline-code">~/.cursor/mcp.json</code> (not the project file). Windsurf (Devin Desktop) reads <code class="inline-code">~/.config/devin/mcp_config.json</code>, or <code class="inline-code">%APPDATA%\devin\mcp_config.json</code> on Windows. The same JSON works for both.</p>
           <pre><code id="snippet-cursor"></code></pre>
         </section>
 
@@ -409,7 +419,7 @@
     </div>
   </dialog>
 
-  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" popover="manual" hidden></div>
 
   <script type="module" src="/app.js"></script>
 </body>

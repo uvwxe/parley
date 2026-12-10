@@ -32,6 +32,10 @@ const LIMITS = {
 
 const PRIORITIES = new Set(['low', 'normal', 'high', 'urgent']);
 
+// Resolved and cancelled decisions are both finished: they retire and trim like resolved ones.
+const isResolvedDecision = (decision) =>
+  decision.status === 'resolved' || decision.status === 'cancelled';
+
 const INVITE_TTL_MS = 24 * 60 * 60 * 1000;
 const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 const SAVE_DELAY_MS = 250;
@@ -85,16 +89,18 @@ function eventsSince(room, since) {
   return room.events.filter((event) => event.seq > since);
 }
 
+// Token prefixes need a left boundary: `risk-assessment` ends in `sk-` and must stay readable.
 const SECRET_PATTERNS = [
   /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----|$)/g,
-  /gh[pousr]_[A-Za-z0-9]{36,}/g,
-  /github_pat_[A-Za-z0-9_]{50,}/g,
-  /sk-[A-Za-z0-9_-]{20,}/g,
-  /[sr]k_(?:live|test)_\w{16,}/g,
-  /A[KS]IA[0-9A-Z]{16}/g,
-  /xox[abprs]-[A-Za-z0-9-]{10,}/g,
-  /AIza[0-9A-Za-z_-]{35}/g,
-  /\d{8,10}:[A-Za-z0-9_-]{35}/g,
+  /(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{36,}/g,
+  /(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{50,}/g,
+  /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/g,
+  /(?<![A-Za-z0-9_-])[sr]k_(?:live|test)_\w{16,}/g,
+  /(?<![A-Za-z0-9_-])A[KS]IA[0-9A-Z]{16}/g,
+  /(?<![A-Za-z0-9_-])xox[abprs]-[A-Za-z0-9-]{10,}/g,
+  /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}/g,
+  // bot123456789:AA… keeps the id's left boundary at `t` in `bot`.
+  /(?<!\d)\d{8,10}:[A-Za-z0-9_-]{35}/g,
   // The lookbehind keeps a run like `eyJeyJ…` from restarting the scan at every `eyJ` (quadratic).
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
 ];
@@ -133,24 +139,33 @@ const INVALID_NAME = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 // Member and invite-seat names must be non-empty single-line text with no
 // control, format or line-separator characters.
 function validateName(name) {
-  if (!name) throw new ApiError(400, 'invalid_name');
+  if (!name || name === '.' || name === '..') throw new ApiError(400, 'invalid_name');
   if (INVALID_NAME.test(name)) throw new ApiError(400, 'invalid_name');
   if (name.length > LIMITS.name) throw new ApiError(400, 'name_too_long');
 }
 
 // Task events carry only the latest note, so a long note history is not re-sent with every change.
 const eventTask = (task) => ({ ...task, notes: task.notes.slice(-1) });
+// Decision events must not share the live object: a later resolve would rewrite the `opened` event.
+const eventDecision = (decision) => ({ ...decision, options: [...decision.options] });
 
 const boardBytes = (tasks, decisions) => byteLength(JSON.stringify({ tasks, decisions }));
 
+// Claims, collisions and releases compare lowercased paths; the stored form keeps its case.
+const fileKey = (filePath) => filePath.toLowerCase();
+
 function cleanFilePath(raw) {
   if (typeof raw !== 'string') throw new ApiError(400, 'invalid_file_path');
-  const p = raw
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/\/+/g, '/')
-    .replace(/^(?:\.\/)+/, '');
-  if (!p || INVALID_NAME.test(p) || p.length > LIMITS.filePath) {
+  const collapsed = raw.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (!collapsed || collapsed.startsWith('/') || /^[A-Za-z]:/.test(collapsed)) {
+    throw new ApiError(400, 'invalid_file_path');
+  }
+  const segments = collapsed.split('/').filter((segment) => segment !== '.' && segment !== '');
+  if (!segments.length || segments.includes('..')) {
+    throw new ApiError(400, 'invalid_file_path');
+  }
+  const p = segments.join('/');
+  if (INVALID_NAME.test(p) || p.length > LIMITS.filePath) {
     throw new ApiError(400, 'invalid_file_path');
   }
   return redact(p);
@@ -163,8 +178,9 @@ function cleanFilesList(rawFiles) {
   const out = [];
   for (const item of rawFiles) {
     const cleaned = cleanFilePath(item);
-    if (seen.has(cleaned)) continue;
-    seen.add(cleaned);
+    const key = fileKey(cleaned);
+    if (seen.has(key)) continue;
+    seen.add(key);
     out.push(cleaned);
   }
   if (out.length > LIMITS.filesPerMember) throw new ApiError(400, 'too_many_files');
@@ -176,10 +192,20 @@ function cleanBranch(value) {
   if (typeof value !== 'string') throw new ApiError(400, 'invalid_branch');
   const branch = value.trim();
   if (!branch) return '';
-  if (branch.length > LIMITS.branch || /[\s\p{Cc}\p{Cf}\u2028\u2029]/u.test(branch)) {
+  if (
+    branch.length > LIMITS.branch ||
+    !/^[A-Za-z0-9._/-]+$/.test(branch) ||
+    /^[-/.]/.test(branch) ||
+    /[/.]$/.test(branch) ||
+    branch.endsWith('.lock') ||
+    branch.includes('..') ||
+    branch.includes('//') ||
+    branch.split('/').some((part) => part.startsWith('.')) ||
+    redact(branch) !== branch
+  ) {
     throw new ApiError(400, 'invalid_branch');
   }
-  return redact(branch);
+  return branch;
 }
 
 export function validateRepo(value) {
@@ -230,6 +256,53 @@ function newestEventTs(events) {
   }, 0);
 }
 
+// A hand-edited file must not make a task action throw: normalize the fields the store trusts.
+function cleanLoadedTask(raw) {
+  const task = raw && typeof raw === 'object' ? raw : {};
+  const priority = PRIORITIES.has(task.priority) ? task.priority : 'normal';
+  let branch = '';
+  try {
+    branch = cleanBranch(task.branch);
+  } catch {
+    branch = '';
+  }
+  const files = [];
+  if (Array.isArray(task.files)) {
+    const seen = new Set();
+    for (const item of task.files) {
+      if (typeof item !== 'string') continue;
+      try {
+        const cleaned = cleanFilePath(item);
+        const key = fileKey(cleaned);
+        if (!seen.has(key)) {
+          seen.add(key);
+          files.push(cleaned);
+        }
+      } catch {}
+      if (files.length >= LIMITS.filesPerMember) break;
+    }
+  }
+  const notes = Array.isArray(task.notes)
+    ? task.notes.filter((entry) => entry && typeof entry === 'object' && typeof entry.text === 'string')
+    : [];
+  return { ...task, priority, branch, files, notes };
+}
+
+function isLoadedDecision(decision) {
+  return (
+    decision &&
+    typeof decision === 'object' &&
+    Number.isFinite(decision.id) &&
+    decision.id > 0 &&
+    typeof decision.question === 'string' &&
+    Array.isArray(decision.options) &&
+    decision.options.length >= 2 &&
+    decision.options.length <= 5 &&
+    decision.options.every((option) => typeof option === 'string') &&
+    ['open', 'resolved', 'cancelled'].includes(decision.status)
+  );
+}
+
 function normalizeRoom(raw) {
   if (!raw || typeof raw !== 'object' || typeof raw.code !== 'string') return null;
   const members = Array.isArray(raw.members)
@@ -247,8 +320,9 @@ function normalizeRoom(raw) {
               if (typeof item !== 'string') continue;
               try {
                 const cleaned = cleanFilePath(item);
-                if (!seen.has(cleaned)) {
-                  seen.add(cleaned);
+                const key = fileKey(cleaned);
+                if (!seen.has(key)) {
+                  seen.add(key);
                   files.push(cleaned);
                 }
               } catch {}
@@ -281,8 +355,10 @@ function normalizeRoom(raw) {
           invite && typeof invite.tokenHash === 'string' && typeof invite.name === 'string',
       )
     : [];
-  const tasks = Array.isArray(raw.tasks) ? raw.tasks : [];
-  const decisions = Array.isArray(raw.decisions) ? raw.decisions : [];
+  const tasks = Array.isArray(raw.tasks)
+    ? raw.tasks.filter((item) => item && typeof item === 'object').map(cleanLoadedTask)
+    : [];
+  const decisions = Array.isArray(raw.decisions) ? raw.decisions.filter(isLoadedDecision) : [];
   const events = Array.isArray(raw.events) ? raw.events.slice(-MAX_EVENTS) : [];
   let repo = null;
   try {
@@ -459,6 +535,10 @@ export class Store {
     for (const rawRoom of rooms) {
       const room = normalizeRoom(rawRoom);
       if (!room) continue;
+      // A tampered file must not leave a room holding more decisions than the live cap.
+      if (room.decisions.length > this.limits.maxDecisions) {
+        room.decisions = room.decisions.slice(-this.limits.maxDecisions);
+      }
       this.rooms.set(room.code, room);
       if (rawRoom.members?.some?.((member) => typeof member?.token === 'string')) {
         migrated = true;
@@ -592,8 +672,8 @@ export class Store {
   // Drop the oldest half (at least one) of a room's decisions, preferring resolved ones.
   trimDecisions(room) {
     const drop = Math.max(1, Math.floor(room.decisions.length / 2));
-    const resolved = room.decisions.filter((decision) => decision.status === 'resolved');
-    const open = room.decisions.filter((decision) => decision.status !== 'resolved');
+    const resolved = room.decisions.filter(isResolvedDecision);
+    const open = room.decisions.filter((decision) => !isResolvedDecision(decision));
     const remove = new Set();
     for (const decision of resolved) {
       if (remove.size >= drop) break;
@@ -910,6 +990,10 @@ export class Store {
   updateSettings(code, token, body = {}) {
     const { room, member } = this.requireOwner(code, token);
     const input = body && typeof body === 'object' ? body : {};
+    // A typo like `repos` must not clear the repo: only a recognized key changes anything.
+    if (!('name' in input) && !('repo' in input)) {
+      throw new ApiError(400, 'nothing_to_update');
+    }
     let hasName = false;
     let nextName = room.name;
     if ('name' in input && input.name !== undefined) {
@@ -957,10 +1041,109 @@ export class Store {
     return { revoked: true, name: removed.name };
   }
 
-  setFiles(code, token, { action = 'claim', paths = [] } = {}) {
+  // Collisions for one member's claims, compared by lowercased path.
+  fileConflicts(room, member) {
+    const byKey = new Map();
+    for (const candidate of room.members) {
+      if (candidate.id === member.id || candidate.state !== 'admitted') continue;
+      if (!Array.isArray(candidate.files)) continue;
+      for (const file of candidate.files) {
+        const key = fileKey(file);
+        const holders = byKey.get(key);
+        if (holders) holders.push(candidate);
+        else byKey.set(key, [candidate]);
+      }
+    }
+    const conflicts = [];
+    for (const file of Array.isArray(member.files) ? member.files : []) {
+      const matches = byKey.get(fileKey(file));
+      if (matches) {
+        conflicts.push({ path: file, holders: matches.map((m) => ({ id: m.id, name: m.name })) });
+      }
+    }
+    return conflicts;
+  }
+
+  emitFiles(room, member, actorId, action, added, removed, task = null) {
+    if (!added.length && !removed.length) return null;
+    const conflicts = this.fileConflicts(room, member).map((conflict) => ({
+      path: conflict.path,
+      holders: conflict.holders.map((holder) => holder.id),
+    }));
+    const payload = {
+      action,
+      paths: [...member.files],
+      added: [...added],
+      removed: [...removed],
+      conflicts,
+    };
+    if (task) payload.task = task.id;
+    if (actorId && actorId !== member.id) payload.by = actorId;
+    return this.emit(room, 'files', member.id, payload);
+  }
+
+  // A task claim drags the task's files into the claimer's claims, silently stopping at the cap.
+  addTaskClaims(room, member, task, actorId) {
+    const current = Array.isArray(member.files) ? member.files : [];
+    const held = new Set(current.map(fileKey));
+    const added = [];
+    for (const file of task.files) {
+      if (current.length + added.length >= LIMITS.filesPerMember) break;
+      const key = fileKey(file);
+      if (held.has(key)) continue;
+      held.add(key);
+      added.push(file);
+    }
+    if (!added.length) return;
+    member.files = [...current, ...added];
+    this.emitFiles(room, member, actorId, 'claim', added, [], task);
+  }
+
+  // Finished or released tasks take their files (matched by key) out of the former owner's claims.
+  removeTaskClaims(room, member, task, actorId) {
+    const keys = new Set(task.files.map(fileKey));
+    const current = Array.isArray(member.files) ? member.files : [];
+    const removed = current.filter((file) => keys.has(fileKey(file)));
+    if (!removed.length) return;
+    const removedKeys = new Set(removed.map(fileKey));
+    member.files = current.filter((file) => !removedKeys.has(fileKey(file)));
+    this.emitFiles(room, member, actorId, 'release', [], removed, task);
+  }
+
+  // An edited task file list moves the owner's claims with it: dropped files released, new ones claimed.
+  syncTaskClaims(room, member, task, beforeFiles, actorId) {
+    const beforeKeys = new Set(beforeFiles.map(fileKey));
+    const afterKeys = new Set(task.files.map(fileKey));
+    const removed = member.files.filter(
+      (file) => beforeKeys.has(fileKey(file)) && !afterKeys.has(fileKey(file)),
+    );
+    const removedKeys = new Set(removed.map(fileKey));
+    const next = member.files.filter((file) => !removedKeys.has(fileKey(file)));
+    const held = new Set(next.map(fileKey));
+    const added = [];
+    for (const file of task.files) {
+      const key = fileKey(file);
+      if (held.has(key)) continue;
+      if (next.length + added.length >= LIMITS.filesPerMember) break;
+      held.add(key);
+      added.push(file);
+    }
+    if (!added.length && !removed.length) return;
+    member.files = [...next, ...added];
+    this.emitFiles(room, member, actorId, 'set', added, removed, task);
+  }
+
+  setFiles(code, token, { action = 'claim', paths = [], member: targetId } = {}) {
     const { room, member } = this.auth(code, token);
     if (!['claim', 'release', 'set', 'clear'].includes(action)) {
       throw new ApiError(400, 'invalid_action');
+    }
+    let target = member;
+    if (typeof targetId === 'string' && targetId && targetId !== member.id) {
+      if (!isAdmin(member)) throw new ApiError(403, 'forbidden');
+      if (action !== 'clear') throw new ApiError(400, 'invalid_action');
+      target = room.members.find((candidate) => candidate.id === targetId);
+      if (!target) throw new ApiError(404, 'member_not_found');
     }
     let cleaned = [];
     if (action !== 'clear') {
@@ -968,56 +1151,42 @@ export class Store {
       const seen = new Set();
       for (const raw of paths) {
         const p = cleanFilePath(raw);
-        if (!seen.has(p)) {
-          seen.add(p);
+        const key = fileKey(p);
+        if (!seen.has(key)) {
+          seen.add(key);
           cleaned.push(p);
         }
       }
     }
-    const current = Array.isArray(member.files) ? member.files : [];
+    const current = Array.isArray(target.files) ? target.files : [];
+    const currentKeys = new Set(current.map(fileKey));
     let next;
     if (action === 'clear') {
       next = [];
     } else if (action === 'set') {
       next = cleaned;
     } else if (action === 'claim') {
-      const seen = new Set(current);
       next = [...current];
       for (const p of cleaned) {
-        if (!seen.has(p)) {
-          seen.add(p);
-          next.push(p);
-        }
+        const key = fileKey(p);
+        if (currentKeys.has(key)) continue;
+        currentKeys.add(key);
+        next.push(p);
       }
     } else {
-      const cleanedSet = new Set(cleaned);
-      next = current.filter((p) => !cleanedSet.has(p));
+      const cleanedKeys = new Set(cleaned.map(fileKey));
+      next = current.filter((p) => !cleanedKeys.has(fileKey(p)));
     }
     if (next.length > LIMITS.filesPerMember) throw new ApiError(400, 'too_many_files');
-    member.files = next;
+    const beforeKeys = new Set(current.map(fileKey));
+    const afterKeys = new Set(next.map(fileKey));
+    const added = next.filter((p) => !beforeKeys.has(fileKey(p)));
+    const removed = current.filter((p) => !afterKeys.has(fileKey(p)));
+    target.files = next;
 
-    const conflicts = [];
-    for (const p of member.files) {
-      const matches = room.members.filter(
-        (candidate) =>
-          candidate.id !== member.id &&
-          candidate.state === 'admitted' &&
-          Array.isArray(candidate.files) &&
-          candidate.files.includes(p),
-      );
-      if (matches.length) {
-        conflicts.push({
-          path: p,
-          holders: matches.map((m) => ({ id: m.id, name: m.name })),
-        });
-      }
-    }
-    this.emit(room, 'files', member.id, {
-      action,
-      paths: [...member.files],
-      conflicts: conflicts.map((c) => ({ path: c.path, holders: c.holders.map((h) => h.id) })),
-    });
-    return { member: publicMember(member), files: [...member.files], conflicts };
+    const conflicts = this.fileConflicts(room, target);
+    this.emitFiles(room, target, member.id, action, added, removed);
+    return { member: publicMember(target), files: [...target.files], conflicts };
   }
 
   createDecision(code, token, { question, options, context = '' } = {}) {
@@ -1060,7 +1229,7 @@ export class Store {
 
     const retireIndex =
       room.decisions.length >= this.limits.maxDecisions
-        ? room.decisions.findIndex((item) => item.status === 'resolved')
+        ? room.decisions.findIndex(isResolvedDecision)
         : -1;
     if (room.decisions.length >= this.limits.maxDecisions && retireIndex < 0) {
       throw new ApiError(409, 'too_many_decisions');
@@ -1091,16 +1260,17 @@ export class Store {
     if (retireIndex >= 0) room.decisions.splice(retireIndex, 1);
     room.decisions.push(decision);
     room.nextDecisionId = id + 1;
-    this.emit(room, 'decision', member.id, { decision, action: 'opened' });
+    this.emit(room, 'decision', member.id, { decision: eventDecision(decision), action: 'opened' });
     return decision;
   }
 
-  resolveDecision(code, token, id, { choice, note = '' } = {}) {
+  resolveDecision(code, token, id, { action = 'resolve', choice, note = '' } = {}) {
     const { room, member } = this.requireAdmin(code, token);
     const decision = room.decisions.find((d) => String(d.id) === String(id));
     if (!decision) throw new ApiError(404, 'decision_not_found');
+    if (action !== 'resolve' && action !== 'cancel') throw new ApiError(400, 'invalid_action');
     if (decision.status !== 'open') throw new ApiError(409, 'already_resolved');
-    if (typeof choice !== 'string' || !decision.options.includes(choice)) {
+    if (action === 'resolve' && (typeof choice !== 'string' || !decision.options.includes(choice))) {
       throw new ApiError(400, 'invalid_choice');
     }
     if (note === null || note === undefined) note = '';
@@ -1110,12 +1280,14 @@ export class Store {
     if (cleanNote && this.isOverBudget()) throw new ApiError(503, 'capacity');
 
     const resolvedTs = now();
+    const status = action === 'cancel' ? 'cancelled' : 'resolved';
+    const nextChoice = action === 'cancel' ? null : choice;
     const projectedDecisions = room.decisions.map((d) =>
       d === decision
         ? {
             ...d,
-            status: 'resolved',
-            choice,
+            status,
+            choice: nextChoice,
             note: cleanNote,
             resolvedBy: member.id,
             resolvedAt: resolvedTs,
@@ -1126,12 +1298,12 @@ export class Store {
       throw new ApiError(409, 'board_too_large');
     }
 
-    decision.status = 'resolved';
-    decision.choice = choice;
+    decision.status = status;
+    decision.choice = nextChoice;
     decision.note = cleanNote;
     decision.resolvedBy = member.id;
     decision.resolvedAt = resolvedTs;
-    this.emit(room, 'decision', member.id, { decision, action: 'resolved' });
+    this.emit(room, 'decision', member.id, { decision: eventDecision(decision), action: status });
     return decision;
   }
 
@@ -1318,12 +1490,46 @@ export class Store {
     return task;
   }
 
-  taskAction(code, token, id, { action, note, priority, branch } = {}) {
+  // Admitted members other than the task's owner whose claims collide with the task's files.
+  taskFileConflicts(code, task) {
+    const room = this.room(code);
+    const conflicts = [];
+    const seen = new Set();
+    for (const file of Array.isArray(task?.files) ? task.files : []) {
+      const key = fileKey(file);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const holders = room.members.filter(
+        (candidate) =>
+          candidate.id !== task.owner &&
+          candidate.state === 'admitted' &&
+          Array.isArray(candidate.files) &&
+          candidate.files.some((path) => fileKey(path) === key),
+      );
+      if (holders.length) {
+        conflicts.push({
+          path: file,
+          holders: holders.map((holder) => ({ id: holder.id, name: holder.name })),
+        });
+      }
+    }
+    return conflicts;
+  }
+
+  taskAction(code, token, id, { action, note, priority, branch, files } = {}) {
     const { room, member } = this.auth(code, token);
     const task = room.tasks.find((item) => String(item.id) === String(id));
     if (!task) throw new ApiError(404, 'task_not_found');
-    if (!['claim', 'release', 'done', 'block', 'note', 'reopen'].includes(action)) {
+    if (!['claim', 'release', 'done', 'block', 'note', 'reopen', 'update'].includes(action)) {
       throw new ApiError(400, 'invalid_action');
+    }
+    if (
+      action === 'update' &&
+      priority === undefined &&
+      branch === undefined &&
+      files === undefined
+    ) {
+      throw new ApiError(400, 'nothing_to_update');
     }
 
     let noteText = null;
@@ -1338,19 +1544,16 @@ export class Store {
     let nextPriority = task.priority;
     if (priority !== undefined) {
       if (!PRIORITIES.has(priority)) throw new ApiError(400, 'invalid_priority');
-      if (task.owner && task.owner !== member.id && !isAdmin(member)) {
-        throw new ApiError(403, 'not_owner');
-      }
       nextPriority = priority;
     }
 
     let nextBranch = task.branch;
-    if (branch !== undefined) {
-      nextBranch = cleanBranch(branch);
-      if (task.owner && task.owner !== member.id && !isAdmin(member)) {
-        throw new ApiError(403, 'not_owner');
-      }
-    }
+    if (branch !== undefined) nextBranch = cleanBranch(branch);
+
+    let nextFiles = Array.isArray(task.files) ? task.files : [];
+    if (files !== undefined) nextFiles = cleanFilesList(files);
+    const metadataChanged =
+      priority !== undefined || branch !== undefined || files !== undefined;
 
     let nextStatus = task.status;
     let nextOwner = task.owner;
@@ -1389,6 +1592,11 @@ export class Store {
       eventAction = 'reopened';
     }
 
+    // Metadata permission runs after the action checks so a lost claim race answers 409, not 403.
+    if (metadataChanged && task.owner && task.owner !== member.id && !isAdmin(member)) {
+      throw new ApiError(403, 'not_owner');
+    }
+
     let noteEntry = null;
     let nextNotes = task.notes;
     if (noteText) {
@@ -1405,7 +1613,8 @@ export class Store {
       }
     }
 
-    if (noteEntry || priority !== undefined || branch !== undefined) {
+    const beforeFiles = Array.isArray(task.files) ? task.files : [];
+    if (noteEntry || metadataChanged) {
       // The room's board is byte-capped: a note or metadata stuffed with control chars (6 JSON
       // bytes each) must not be able to bloat it past the cap.
       const projectedTasks = room.tasks.map((candidate) => {
@@ -1413,6 +1622,7 @@ export class Store {
         const copy = { ...candidate, notes: nextNotes, status: nextStatus, owner: nextOwner };
         if (priority !== undefined) copy.priority = nextPriority;
         if (branch !== undefined) copy.branch = nextBranch;
+        if (files !== undefined) copy.files = nextFiles;
         return copy;
       });
       if (boardBytes(projectedTasks, room.decisions) > this.limits.maxRoomTaskBytes) {
@@ -1420,16 +1630,35 @@ export class Store {
       }
     }
 
+    const formerOwner = task.owner;
     task.status = nextStatus;
     task.owner = nextOwner;
     if (priority !== undefined) task.priority = nextPriority;
     if (branch !== undefined) task.branch = nextBranch;
+    if (files !== undefined) task.files = nextFiles;
     if (noteEntry) task.notes = nextNotes;
     task.updatedAt = now();
     this.emit(room, 'task', member.id, {
       task: eventTask(task),
       action: eventAction,
     });
+
+    if (action === 'claim') {
+      this.addTaskClaims(room, member, task, member.id);
+    } else if (
+      files !== undefined &&
+      task.owner &&
+      (nextStatus === 'claimed' || nextStatus === 'blocked')
+    ) {
+      const owner = room.members.find((candidate) => candidate.id === task.owner);
+      if (owner) this.syncTaskClaims(room, owner, task, beforeFiles, member.id);
+    } else if (
+      formerOwner &&
+      (action === 'release' || action === 'done' || action === 'reopen')
+    ) {
+      const former = room.members.find((candidate) => candidate.id === formerOwner);
+      if (former) this.removeTaskClaims(room, former, task, member.id);
+    }
     return task;
   }
 

@@ -296,6 +296,12 @@ async function handleApi(req, res, store, url, parts, context) {
       // Ack the room cursor, not just the last visible event, so invisible events are skipped too.
       store.markRead(member, room.seq);
     }
+    const rawReadSeq = url.searchParams.get('readSeq');
+    const readSeq = rawReadSeq === null || rawReadSeq.trim() === '' ? NaN : Number(rawReadSeq);
+    if (Number.isFinite(readSeq)) {
+      // The caller's own cursor: a shorter rendered window pulls it back, which only re-delivers.
+      member.readSeq = Math.min(Math.max(0, Math.trunc(readSeq)), room.seq);
+    }
     return sendJson(res, 200, { events, lastSeq: room.seq });
   }
 
@@ -361,13 +367,13 @@ async function handleApi(req, res, store, url, parts, context) {
   if (sub === 'tasks' && !rawId) {
     if (req.method !== 'POST') throw new ApiError(404, 'not_found');
     const task = store.createTask(code, token, await readJson(req));
-    return sendJson(res, 201, { task });
+    return sendJson(res, 201, { task, conflicts: store.taskFileConflicts(code, task) });
   }
 
   if (sub === 'tasks' && rawId) {
     if (req.method !== 'POST') throw new ApiError(404, 'not_found');
     const task = store.taskAction(code, token, Number(rawId), await readJson(req));
-    return sendJson(res, 200, { task });
+    return sendJson(res, 200, { task, conflicts: store.taskFileConflicts(code, task) });
   }
 
   throw new ApiError(404, 'not_found');

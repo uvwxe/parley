@@ -75,24 +75,42 @@ async function setupRoom(base) {
   });
   assert.equal(agentJoin.status, 200);
 
-  const humanInvite = await call(base, `/api/rooms/${code}/invites`, {
+  // An invite join is always an agent seat, so a real human knocks on the party code and is admitted.
+  const human = await knockAndAdmit(base, code, ownerJoin.body.token, 'partner');
+  const humanAdmin = await knockAndAdmit(base, code, ownerJoin.body.token, 'warden');
+  const promote = await call(base, `/api/rooms/${code}/members/${humanAdmin.member.id}`, {
     method: 'POST',
     token: ownerJoin.body.token,
-    body: { name: 'partner', client: 'test' },
+    body: { action: 'promote' },
   });
-  assert.equal(humanInvite.status, 201);
-  const humanJoin = await call(base, `/api/rooms/${code}/join`, {
-    method: 'POST',
-    body: { name: 'partner', kind: 'human', token: humanInvite.body.key },
-  });
-  assert.equal(humanJoin.status, 200);
+  assert.equal(promote.status, 200);
+  assert.equal(promote.body.member.role, 'admin');
 
   return {
     code,
     owner: ownerJoin.body,
     agent: agentJoin.body,
-    human: humanJoin.body,
+    human,
+    humanAdmin,
   };
+}
+
+async function knockAndAdmit(base, code, ownerToken, name) {
+  const knock = await call(base, `/api/rooms/${code}/join`, {
+    method: 'POST',
+    body: { name, kind: 'human' },
+  });
+  assert.equal(knock.status, 202);
+  assert.equal(knock.body.member.kind, 'human');
+  assert.equal(knock.body.pending, true);
+  const admit = await call(base, `/api/rooms/${code}/members/${knock.body.member.id}`, {
+    method: 'POST',
+    token: ownerToken,
+    body: { action: 'admit' },
+  });
+  assert.equal(admit.status, 200);
+  assert.equal(admit.body.member.state, 'admitted');
+  return knock.body;
 }
 
 test('new Wave 6 routes reject unsupported HTTP methods with 404 not_found', async (t) => {
@@ -273,7 +291,7 @@ test('POST /files requires auth and tracks active files and conflicts', async (t
 test('POST /decisions and POST /decisions/:id enforce auth and block agents from resolving', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.close());
-  const { code, owner, agent } = await setupRoom(relay.base);
+  const { code, owner, agent, human, humanAdmin } = await setupRoom(relay.base);
 
   const unauthCreate = await call(relay.base, `/api/rooms/${code}/decisions`, {
     method: 'POST',
@@ -303,6 +321,13 @@ test('POST /decisions and POST /decisions/:id enforce auth and block agents from
   });
   assert.equal(agentResolve.status, 403);
 
+  const humanResolve = await call(relay.base, `/api/rooms/${code}/decisions/${id}`, {
+    method: 'POST',
+    token: human.token,
+    body: { choice: 'Yes' },
+  });
+  assert.equal(humanResolve.status, 403);
+
   const ownerResolve = await call(relay.base, `/api/rooms/${code}/decisions/${id}`, {
     method: 'POST',
     token: owner.token,
@@ -310,6 +335,21 @@ test('POST /decisions and POST /decisions/:id enforce auth and block agents from
   });
   assert.equal(ownerResolve.status, 200);
   assert.equal(ownerResolve.body.decision.choice, 'Yes');
+
+  // A promoted human admin resolves too.
+  const second = await call(relay.base, `/api/rooms/${code}/decisions`, {
+    method: 'POST',
+    token: agent.token,
+    body: { question: 'Ship it?', options: ['Yes', 'No'] },
+  });
+  assert.equal(second.status, 201);
+  const adminResolve = await call(relay.base, `/api/rooms/${code}/decisions/${second.body.decision.id}`, {
+    method: 'POST',
+    token: humanAdmin.token,
+    body: { choice: 'No' },
+  });
+  assert.equal(adminResolve.status, 200);
+  assert.equal(adminResolve.body.decision.resolvedBy, humanAdmin.member.id);
 });
 
 test('POST /settings requires owner and updates room settings', async (t) => {
@@ -347,4 +387,295 @@ test('POST /settings requires owner and updates room settings', async (t) => {
   assert.equal(updated.body.room.name, 'Wave 6 Renamed');
   assert.equal(updated.body.room.repo, 'https://github.com/acme/parley');
   assert.ok(updated.body.room.createdAt);
+});
+
+test('POST /settings needs a name or repo key and keeps the repo on a typo (C9)', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.close());
+  const { code, owner } = await setupRoom(relay.base);
+
+  const repo = 'https://github.com/acme/parley';
+  const initial = await call(relay.base, `/api/rooms/${code}/settings`, {
+    method: 'POST',
+    token: owner.token,
+    body: { name: 'Wave 6', repo },
+  });
+  assert.equal(initial.status, 200);
+
+  const renamed = await call(relay.base, `/api/rooms/${code}/settings`, {
+    method: 'POST',
+    token: owner.token,
+    body: { name: 'Wave 6 Renamed' },
+  });
+  assert.equal(renamed.status, 200);
+  assert.equal(renamed.body.room.repo, repo);
+
+  for (const body of [{}, { repos: 'https://github.com/acme/evil' }]) {
+    const rejected = await call(relay.base, `/api/rooms/${code}/settings`, {
+      method: 'POST',
+      token: owner.token,
+      body,
+    });
+    assert.equal(rejected.status, 400, `settings ${JSON.stringify(body)} should return 400`);
+    assert.equal(rejected.body?.error, 'nothing_to_update');
+  }
+
+  const after = await call(relay.base, `/api/rooms/${code}`, { token: owner.token });
+  assert.equal(after.body.room.name, 'Wave 6 Renamed');
+  assert.equal(after.body.room.repo, repo);
+});
+
+test('invite names "." and ".." are rejected as invalid_name (C10)', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.close());
+  const { code, owner } = await setupRoom(relay.base);
+
+  for (const name of ['.', '..']) {
+    const res = await call(relay.base, `/api/rooms/${code}/invites`, {
+      method: 'POST',
+      token: owner.token,
+      body: { name, client: 'test' },
+    });
+    assert.equal(res.status, 400, `invite named ${JSON.stringify(name)} should return 400`);
+    assert.equal(res.body?.error, 'invalid_name');
+  }
+});
+
+test('POST /tasks reports file conflicts and claiming the task copies its files into the claims (C4)', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.close());
+  const { code, owner, agent } = await setupRoom(relay.base);
+
+  const agentClaim = await call(relay.base, `/api/rooms/${code}/files`, {
+    method: 'POST',
+    token: agent.token,
+    body: { action: 'claim', paths: ['src/one.js'] },
+  });
+  assert.equal(agentClaim.status, 200);
+
+  const created = await call(relay.base, `/api/rooms/${code}/tasks`, {
+    method: 'POST',
+    token: owner.token,
+    body: { title: 'Wire it up', files: ['src/one.js', 'src/two.js'] },
+  });
+  assert.equal(created.status, 201);
+  assert.deepEqual(created.body.conflicts, [
+    { path: 'src/one.js', holders: [{ id: agent.member.id, name: 'codex' }] },
+  ]);
+
+  const ownerClaim = await call(relay.base, `/api/rooms/${code}/files`, {
+    method: 'POST',
+    token: owner.token,
+    body: { action: 'claim', paths: ['src/two.js'] },
+  });
+  assert.equal(ownerClaim.status, 200);
+
+  const claimed = await call(relay.base, `/api/rooms/${code}/tasks/${created.body.task.id}`, {
+    method: 'POST',
+    token: agent.token,
+    body: { action: 'claim' },
+  });
+  assert.equal(claimed.status, 200);
+  assert.equal(claimed.body.task.owner, agent.member.id);
+  assert.deepEqual(claimed.body.conflicts, [
+    { path: 'src/two.js', holders: [{ id: owner.member.id, name: 'owner' }] },
+  ]);
+
+  const snapshot = await call(relay.base, `/api/rooms/${code}`, { token: owner.token });
+  const agentRow = snapshot.body.members.find((member) => member.id === agent.member.id);
+  assert.deepEqual([...agentRow.files].sort(), ['src/one.js', 'src/two.js']);
+});
+
+test('POST /files clear lets an admin clear another member\'s claims only (C5)', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.close());
+  const { code, owner, agent, human } = await setupRoom(relay.base);
+
+  const claimed = await call(relay.base, `/api/rooms/${code}/files`, {
+    method: 'POST',
+    token: agent.token,
+    body: { action: 'claim', paths: ['src/a.js', 'src/b.js'] },
+  });
+  assert.equal(claimed.status, 200);
+
+  const byHuman = await call(relay.base, `/api/rooms/${code}/files`, {
+    method: 'POST',
+    token: human.token,
+    body: { action: 'clear', member: agent.member.id },
+  });
+  assert.equal(byHuman.status, 403);
+  assert.equal(byHuman.body?.error, 'forbidden');
+
+  const badAction = await call(relay.base, `/api/rooms/${code}/files`, {
+    method: 'POST',
+    token: owner.token,
+    body: { action: 'claim', member: agent.member.id },
+  });
+  assert.equal(badAction.status, 400);
+  assert.equal(badAction.body?.error, 'invalid_action');
+
+  const unknown = await call(relay.base, `/api/rooms/${code}/files`, {
+    method: 'POST',
+    token: owner.token,
+    body: { action: 'clear', member: 'nope' },
+  });
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.body?.error, 'member_not_found');
+
+  const cleared = await call(relay.base, `/api/rooms/${code}/files`, {
+    method: 'POST',
+    token: owner.token,
+    body: { action: 'clear', member: agent.member.id },
+  });
+  assert.equal(cleared.status, 200);
+
+  const snapshot = await call(relay.base, `/api/rooms/${code}`, { token: owner.token });
+  assert.deepEqual(snapshot.body.members.find((member) => member.id === agent.member.id).files, []);
+
+  const events = await call(relay.base, `/api/rooms/${code}/events?since=0`, { token: owner.token });
+  const clearEvent = events.body.events.find((event) => event.type === 'files' && event.action === 'clear');
+  assert.equal(clearEvent.from, agent.member.id);
+  assert.equal(clearEvent.by, owner.member.id);
+  assert.deepEqual(clearEvent.paths, []);
+});
+
+test('POST /decisions/:id cancel resolves as cancelled and only humans may do it (C6)', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.close());
+  const { code, owner, agent, human, humanAdmin } = await setupRoom(relay.base);
+
+  const created = await call(relay.base, `/api/rooms/${code}/decisions`, {
+    method: 'POST',
+    token: agent.token,
+    body: { question: 'Ship it?', options: ['Yes', 'No'] },
+  });
+  assert.equal(created.status, 201);
+  const id = created.body.decision.id;
+
+  const humanCancel = await call(relay.base, `/api/rooms/${code}/decisions/${id}`, {
+    method: 'POST',
+    token: human.token,
+    body: { action: 'cancel' },
+  });
+  assert.equal(humanCancel.status, 403);
+
+  const badAction = await call(relay.base, `/api/rooms/${code}/decisions/${id}`, {
+    method: 'POST',
+    token: owner.token,
+    body: { action: 'nope' },
+  });
+  assert.equal(badAction.status, 400);
+  assert.equal(badAction.body?.error, 'invalid_action');
+
+  const cancelled = await call(relay.base, `/api/rooms/${code}/decisions/${id}`, {
+    method: 'POST',
+    token: humanAdmin.token,
+    body: { action: 'cancel', note: 'superseded' },
+  });
+  assert.equal(cancelled.status, 200);
+  assert.equal(cancelled.body.decision.status, 'cancelled');
+  assert.equal(cancelled.body.decision.choice, null);
+  assert.equal(cancelled.body.decision.note, 'superseded');
+  assert.equal(cancelled.body.decision.resolvedBy, humanAdmin.member.id);
+  assert.ok(cancelled.body.decision.resolvedAt);
+
+  const again = await call(relay.base, `/api/rooms/${code}/decisions/${id}`, {
+    method: 'POST',
+    token: owner.token,
+    body: { action: 'cancel' },
+  });
+  assert.equal(again.status, 409);
+  assert.equal(again.body?.error, 'already_resolved');
+
+  const second = await call(relay.base, `/api/rooms/${code}/decisions`, {
+    method: 'POST',
+    token: agent.token,
+    body: { question: 'Still useful?', options: ['Yes', 'No'] },
+  });
+  assert.equal(second.status, 201);
+  const ownerCancel = await call(relay.base, `/api/rooms/${code}/decisions/${second.body.decision.id}`, {
+    method: 'POST',
+    token: owner.token,
+    body: { action: 'cancel' },
+  });
+  assert.equal(ownerCancel.status, 200);
+  assert.equal(ownerCancel.body.decision.status, 'cancelled');
+
+  const events = await call(relay.base, `/api/rooms/${code}/events?since=0`, { token: owner.token });
+  const cancelledEvent = events.body.events.find(
+    (event) => event.type === 'decision' && event.action === 'cancelled',
+  );
+  assert.equal(cancelledEvent.from, humanAdmin.member.id);
+  assert.equal(cancelledEvent.decision.status, 'cancelled');
+});
+
+test('decision events keep the decision as it looked when emitted (C7)', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.close());
+  const { code, owner, agent } = await setupRoom(relay.base);
+
+  const created = await call(relay.base, `/api/rooms/${code}/decisions`, {
+    method: 'POST',
+    token: agent.token,
+    body: { question: 'Snapshot?', options: ['Yes', 'No'] },
+  });
+  assert.equal(created.status, 201);
+  const id = created.body.decision.id;
+
+  const resolved = await call(relay.base, `/api/rooms/${code}/decisions/${id}`, {
+    method: 'POST',
+    token: owner.token,
+    body: { choice: 'No' },
+  });
+  assert.equal(resolved.status, 200);
+
+  const events = await call(relay.base, `/api/rooms/${code}/events?since=0`, { token: owner.token });
+  const opened = events.body.events.find((event) => event.type === 'decision' && event.action === 'opened');
+  assert.equal(opened.decision.status, 'open');
+  assert.equal(opened.decision.choice, null);
+  assert.deepEqual(opened.decision.options, ['Yes', 'No']);
+  const closed = events.body.events.find((event) => event.type === 'decision' && event.action === 'resolved');
+  assert.equal(closed.decision.status, 'resolved');
+  assert.equal(closed.decision.choice, 'No');
+});
+
+test('GET /events readSeq sets the caller cursor within [0, room.seq] after ack, and /me reports it', async (t) => {
+  const relay = await startRelay();
+  t.after(() => relay.close());
+  const { code, agent } = await setupRoom(relay.base);
+
+  const readSeq = async () => {
+    const me = await call(relay.base, `/api/rooms/${code}/me`, { token: agent.token });
+    assert.equal(me.status, 200);
+    return me.body.readSeq;
+  };
+
+  const acked = await call(relay.base, `/api/rooms/${code}/events?since=0&ack=1`, { token: agent.token });
+  assert.equal(acked.status, 200);
+  const lastSeq = acked.body.lastSeq;
+  assert.ok(lastSeq > 2);
+  assert.equal(await readSeq(), lastSeq);
+
+  // readSeq applies after ack, so a truncated reader pulls the cursor back to what it rendered.
+  const lowered = await call(relay.base, `/api/rooms/${code}/events?since=0&ack=1&readSeq=2`, {
+    token: agent.token,
+  });
+  assert.equal(lowered.status, 200);
+  assert.equal(await readSeq(), 2);
+
+  // Non-numeric values are ignored; out-of-range values clamp to [0, room.seq].
+  await call(relay.base, `/api/rooms/${code}/events?since=${lastSeq}&readSeq=not-a-number`, {
+    token: agent.token,
+  });
+  assert.equal(await readSeq(), 2);
+
+  await call(relay.base, `/api/rooms/${code}/events?since=${lastSeq}&readSeq=${lastSeq + 100}`, {
+    token: agent.token,
+  });
+  assert.equal(await readSeq(), lastSeq);
+
+  await call(relay.base, `/api/rooms/${code}/events?since=${lastSeq}&readSeq=-5`, {
+    token: agent.token,
+  });
+  assert.equal(await readSeq(), 0);
 });

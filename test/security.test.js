@@ -6,6 +6,7 @@ import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createBridge, formatEvent, sanitizeUntrusted, wrapUntrusted } from '../src/mcp.js';
 import { clientIp, createServer, startServer } from '../src/server.js';
 import { redact } from '../src/store.js';
@@ -465,6 +466,8 @@ test('security headers on every response, CSP on HTML, no CORS on /api', async (
   assert.match(csp, /default-src 'self'/);
   assert.match(csp, /frame-ancestors 'none'/);
   assert.match(csp, /connect-src 'self'/);
+  assert.doesNotMatch(csp, /'unsafe-inline'/);
+  assert.doesNotMatch(csp, /'unsafe-eval'/);
 
   const api = await call(relay.base, '/api/rooms/NOPE2222', { token: 'x' });
   assert.equal(api.status, 401);
@@ -482,6 +485,51 @@ test('security headers on every response, CSP on HTML, no CORS on /api', async (
     assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
     assert.equal(response.headers.get('x-frame-options'), 'DENY');
   }
+});
+
+test('the UI ships no inline script, inline styles or HTML-string sinks', async (t) => {
+  const readPublic = (name) =>
+    fs.readFileSync(fileURLToPath(new URL(`../public/${name}`, import.meta.url)), 'utf8');
+
+  const html = readPublic('index.html');
+  assert.doesNotMatch(html, /<style/i, 'index.html must not carry a <style> block');
+  assert.doesNotMatch(html, /<[^>]*\sstyle\s*=/i, 'index.html must not use inline style attributes');
+  assert.doesNotMatch(html, /<[^>]*\son[a-z]+\s*=/i, 'index.html must not use inline event handlers');
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i, 'every <script> must load from src');
+
+  const scripts = ['app.js'];
+  if (fs.existsSync(fileURLToPath(new URL('../public/markdown.js', import.meta.url)))) {
+    scripts.push('markdown.js');
+  }
+  for (const name of scripts) {
+    const source = readPublic(name);
+    for (const banned of [
+      'innerHTML',
+      'outerHTML',
+      'insertAdjacentHTML',
+      'document.write',
+      'eval(',
+      'new Function',
+    ]) {
+      assert.equal(
+        source.includes(banned),
+        false,
+        `public/${name} must not contain ${banned}`,
+      );
+    }
+  }
+});
+
+test('GET /markdown.js serves the rich-text module as JavaScript', async (t) => {
+  if (!fs.existsSync(fileURLToPath(new URL('../public/markdown.js', import.meta.url)))) {
+    t.skip('public/markdown.js does not exist yet');
+    return;
+  }
+  const relay = await startRelay();
+  t.after(() => relay.close());
+  const res = await call(relay.base, '/markdown.js');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') ?? '', /javascript/);
 });
 
 test('the owner seat is claimed only with the one-time ownerKey', async (t) => {
