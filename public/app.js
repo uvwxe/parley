@@ -1,6 +1,9 @@
 const MAX_FEED_ITEMS = 300;
 const RECONNECT_DELAY_MS = 2000;
 const SNAPSHOT_INTERVAL_MS = 30000;
+const RECENT_ROOMS_KEY = "parley.recent";
+const MAX_RECENT_ROOMS = 8;
+const PRIORITY_RANK = { urgent: 0, high: 1, normal: 2, low: 3 };
 
 const landingView = document.getElementById("landing");
 const pendingView = document.getElementById("pending");
@@ -18,7 +21,14 @@ const joinName = document.getElementById("join-name");
 const createError = document.getElementById("create-error");
 const joinError = document.getElementById("join-error");
 const landingNotice = document.getElementById("landing-notice");
+const recentRoomsSection = document.getElementById("recent-rooms");
+const recentRoomsList = document.getElementById("recent-rooms-list");
 const roomNameEl = document.getElementById("room-name");
+const roomNameEdit = document.getElementById("room-name-edit");
+const roomNameForm = document.getElementById("room-name-form");
+const roomNameInput = document.getElementById("room-name-input");
+const roomNameCancel = document.getElementById("room-name-cancel");
+const roomNameError = document.getElementById("room-name-error");
 const roomCodeEl = document.getElementById("room-code");
 const roomHome = document.getElementById("room-home");
 const repoLink = document.getElementById("repo-link");
@@ -33,8 +43,10 @@ const copyCodeButton = document.getElementById("copy-code");
 const copyLinkButton = document.getElementById("copy-link");
 const connectionEl = document.getElementById("connection");
 const connectionText = document.getElementById("connection-text");
+const shortcutsButton = document.getElementById("shortcuts-open");
 const connectButton = document.getElementById("connect-open");
 const lockToggle = document.getElementById("lock-toggle");
+const collisionsBanner = document.getElementById("collisions-banner");
 const knocksPanel = document.getElementById("knocks-panel");
 const knocksList = document.getElementById("knocks-list");
 const knocksCount = document.getElementById("knocks-count");
@@ -43,17 +55,29 @@ const membersCount = document.getElementById("members-count");
 const statusForm = document.getElementById("status-form");
 const statusInput = document.getElementById("status-input");
 const statusClear = document.getElementById("status-clear");
+const feedFiltersEl = document.getElementById("feed-filters");
+const feedSearchInput = document.getElementById("feed-search");
+const exportMdButton = document.getElementById("export-md");
+const alertsToggleButton = document.getElementById("alerts-toggle");
+const decisionsBar = document.getElementById("decisions-bar");
 const feedEl = document.getElementById("feed");
+const jumpLatestButton = document.getElementById("jump-latest");
 const composer = document.getElementById("composer");
+const mentionAc = document.getElementById("mention-ac");
 const messageEl = document.getElementById("message");
 const sendButton = composer.querySelector('button[type="submit"]');
 const mentionSelect = document.getElementById("mention");
+const askDecisionButton = document.getElementById("ask-decision-open");
+const boardFiltersEl = document.getElementById("board-filters");
+const boardSearchInput = document.getElementById("board-search");
 const taskGroups = document.getElementById("task-groups");
 const tasksCount = document.getElementById("tasks-count");
 const boardEmpty = document.getElementById("board-empty");
 const taskForm = document.getElementById("task-form");
 const taskTitle = document.getElementById("task-title");
 const taskDesc = document.getElementById("task-desc");
+const taskPriority = document.getElementById("task-priority");
+const taskBranch = document.getElementById("task-branch");
 const taskError = document.getElementById("task-error");
 const connectDialog = document.getElementById("connect-dialog");
 const connectClose = document.getElementById("connect-close");
@@ -71,11 +95,13 @@ const seatError = document.getElementById("seat-error");
 const seatClientButtons = [...document.querySelectorAll(".seat-client")];
 const snippetClaudeSection = document.getElementById("snippet-claude-section");
 const snippetCodexSection = document.getElementById("snippet-codex-section");
+const snippetCursorSection = document.getElementById("snippet-cursor-section");
 const snippetAgentSection = document.getElementById("snippet-agent-section");
 const snippetClaude = document.getElementById("snippet-claude");
 const snippetCodexToml = document.getElementById("snippet-codex-toml");
 const snippetClaudeHooks = document.getElementById("snippet-claude-hooks");
 const snippetCodexHooks = document.getElementById("snippet-codex-hooks");
+const snippetCursor = document.getElementById("snippet-cursor");
 const snippetAgentUrl = document.getElementById("snippet-agent-url");
 const snippetAgentHeader = document.getElementById("snippet-agent-header");
 const snippetAgentHook = document.getElementById("snippet-agent-hook");
@@ -83,18 +109,34 @@ const copyClaudeButton = document.getElementById("copy-claude");
 const copyCodexTomlButton = document.getElementById("copy-codex-toml");
 const copyClaudeHooksButton = document.getElementById("copy-claude-hooks");
 const copyCodexHooksButton = document.getElementById("copy-codex-hooks");
+const copyCursorButton = document.getElementById("copy-cursor");
 const copyAgentUrlButton = document.getElementById("copy-agent-url");
 const copyAgentHeaderButton = document.getElementById("copy-agent-header");
 const copyAgentHookButton = document.getElementById("copy-agent-hook");
 const dialogTell = document.getElementById("dialog-tell");
 const dialogTellText = document.getElementById("dialog-tell-text");
 const copyTellButton = document.getElementById("copy-tell");
+const activeInvitesSection = document.getElementById("active-invites");
+const activeInvitesCount = document.getElementById("active-invites-count");
+const activeInvitesList = document.getElementById("active-invites-list");
+const decisionDialog = document.getElementById("decision-dialog");
+const decisionClose = document.getElementById("decision-close");
+const decisionForm = document.getElementById("decision-form");
+const decisionQuestion = document.getElementById("decision-question");
+const decisionOptions = document.getElementById("decision-options");
+const decisionContext = document.getElementById("decision-context");
+const decisionSubmit = document.getElementById("decision-submit");
+const decisionCancel = document.getElementById("decision-cancel");
+const decisionError = document.getElementById("decision-error");
+const shortcutsDialog = document.getElementById("shortcuts-dialog");
+const shortcutsClose = document.getElementById("shortcuts-close");
 const toastEl = document.getElementById("toast");
 
 const AGENT_INSTRUCTION = "Join the parley room and coordinate with my partner.";
 const SEAT_CLIENTS = {
   "claude-code": { suffix: "claude", label: "Claude Code" },
   codex: { suffix: "codex", label: "Codex" },
+  cursor: { suffix: "cursor", label: "Cursor / Windsurf" },
   agent: { suffix: "agent", label: "Other MCP" },
 };
 
@@ -115,9 +157,12 @@ const state = {
   people: new Map(),
   knocks: new Map(),
   tasks: new Map(),
+  decisions: new Map(),
+  invites: [],
   log: [],
   lastSeq: 0,
   unread: 0,
+  belowCount: 0,
   controller: null,
   snapshotTimer: null,
   snapshotBusy: false,
@@ -125,10 +170,21 @@ const state = {
   expandedTasks: new Set(),
   notingTaskId: null,
   noteDrafts: new Map(),
+  decisionNoteDrafts: new Map(),
+  feedFilter: "all",
+  feedSearch: "",
+  boardFilter: "all",
+  boardSearch: "",
+  alertsEnabled: false,
+  mentionMatches: [],
+  mentionIndex: 0,
+  mentionRange: null,
 };
 
 const copyTimers = new WeakMap();
+const highlightTimers = new WeakMap();
 let toastTimer = null;
+let audioCtx = null;
 let connectSeat = null;
 let seatClient = "claude-code";
 let seatNameTouched = false;
@@ -205,6 +261,101 @@ function tokenKey(code) {
 
 function nameKey(code) {
   return `parley.name.${code}`;
+}
+
+function readRecentRooms() {
+  const raw = readStore(RECENT_ROOMS_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const list = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const code = normalizeCode(item.code);
+      if (!code || seen.has(code)) continue;
+      seen.add(code);
+      list.push({
+        code,
+        name: typeof item.name === "string" ? item.name.trim().slice(0, 80) : "",
+        lastVisited: Number(item.lastVisited) || 0,
+      });
+      if (list.length >= MAX_RECENT_ROOMS) break;
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentRoom(code, name) {
+  const cleanCode = normalizeCode(code);
+  if (!cleanCode) return;
+  const cleanName = typeof name === "string" ? name.trim().slice(0, 80) : "";
+  const existing = readRecentRooms().filter((item) => item.code !== cleanCode);
+  const next = [{ code: cleanCode, name: cleanName, lastVisited: Date.now() }, ...existing]
+    .slice(0, MAX_RECENT_ROOMS);
+  writeStore(RECENT_ROOMS_KEY, JSON.stringify(next));
+}
+
+function removeRecentRoom(code) {
+  const cleanCode = normalizeCode(code);
+  if (!cleanCode) return;
+  const next = readRecentRooms().filter((item) => item.code !== cleanCode);
+  if (next.length) writeStore(RECENT_ROOMS_KEY, JSON.stringify(next));
+  else removeStore(RECENT_ROOMS_KEY);
+  renderRecentRooms();
+}
+
+function formatRecentTime(ts) {
+  if (!ts) return "";
+  const diff = Date.now() - ts;
+  if (diff < 60_000) return "just now";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
+  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)}d ago`;
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+function renderRecentRooms() {
+  if (!recentRoomsSection || !recentRoomsList) return;
+  const rooms = readRecentRooms();
+  recentRoomsList.replaceChildren();
+  if (!rooms.length) {
+    recentRoomsSection.hidden = true;
+    return;
+  }
+  recentRoomsSection.hidden = false;
+  const fragment = document.createDocumentFragment();
+  for (const room of rooms) {
+    const item = el("li", "recent-room-item");
+    const info = el("div", "recent-room-info");
+    const titleRow = el("div", "recent-room-top");
+    titleRow.append(el("span", "recent-room-name", room.name || "Untitled room"));
+    titleRow.append(el("code", "recent-room-code", room.code));
+    info.append(titleRow);
+    const when = formatRecentTime(room.lastVisited);
+    if (when) info.append(el("span", "recent-room-time", when));
+    item.append(info);
+
+    const actions = el("div", "recent-room-actions");
+    const reenter = el("button", "btn btn-secondary btn-small", "Re-enter");
+    reenter.type = "button";
+    reenter.dataset.recentEnter = room.code;
+    reenter.setAttribute("aria-label", `Re-enter room ${room.name || room.code}`);
+    const forget = el("button", "btn btn-quiet btn-small recent-room-forget", "×");
+    forget.type = "button";
+    forget.dataset.recentForget = room.code;
+    forget.setAttribute("aria-label", `Forget room ${room.code}`);
+    forget.title = "Forget room";
+    actions.append(reenter, forget);
+    item.append(actions);
+    fragment.append(item);
+  }
+  recentRoomsList.append(fragment);
 }
 
 function sleep(ms) {
@@ -292,6 +443,7 @@ function errorMessage(error, fallback) {
     cannot_promote: "Only admitted humans can be made admin.",
     owner_protected: "The host cannot be demoted.",
     task_not_found: "That task no longer exists.",
+    task_not_claimed: "Only a claimed or blocked task can be released.",
     task_not_done: "Only a completed task can be reopened.",
     not_owner: "Only the task owner can do that.",
     invalid_action: "That task action is not supported.",
@@ -302,8 +454,23 @@ function errorMessage(error, fallback) {
     board_too_large: "The task board is full. Finish or clear some tasks first.",
     too_many_tasks: "The task board is full. Finish or clear some tasks first.",
     too_many_invites: "Too many unused agent seats. Use one, or wait for one to expire.",
+    invite_not_found: "That agent seat invite no longer exists or was already used.",
     name_reserved: "That name is reserved. Pick another name.",
     invite_name_mismatch: "That invite key belongs to a different seat name.",
+    invalid_file_path: "One of those file paths is not valid.",
+    invalid_files: "File claims must be a list of file paths.",
+    too_many_files: "Too many files claimed at once.",
+    invalid_question: "Add a valid decision question.",
+    question_too_long: "That decision question is too long.",
+    invalid_context: "That decision context is not valid.",
+    context_too_long: "That decision context is too long.",
+    invalid_options: "Provide 2 to 5 distinct options for the decision.",
+    too_many_decisions: "Too many open decisions. Resolve one first.",
+    decision_not_found: "That decision no longer exists.",
+    already_resolved: "That decision has already been resolved.",
+    invalid_choice: "Choose one of the listed options.",
+    invalid_priority: "Priority must be low, normal, high, or urgent.",
+    invalid_branch: "That branch name is not valid.",
     bad_token: "That key is invalid or has expired. Join again.",
     unknown_member: "That member is no longer in the room.",
     member_not_found: "That member is no longer in the room.",
@@ -477,6 +644,8 @@ function showLanding({ prefillCode, notice } = {}) {
   roomView.hidden = true;
   pendingView.hidden = true;
   closeConnectDialog();
+  closeDecisionDialog();
+  closeShortcutsDialog();
   landingView.hidden = false;
   document.body.classList.remove("in-room");
   document.title = "Parley — A group chat for your AI agents";
@@ -486,6 +655,7 @@ function showLanding({ prefillCode, notice } = {}) {
   if (!joinName.value) joinName.value = lastName;
   if (prefillCode) joinCode.value = normalizeCode(prefillCode);
 
+  renderRecentRooms();
   setLandingNotice(notice || "");
   setFormError(createError, "");
   setFormError(joinError, "");
@@ -501,6 +671,14 @@ function showRoom() {
 
 function closeConnectDialog() {
   if (connectDialog.open) connectDialog.close();
+}
+
+function closeDecisionDialog() {
+  if (decisionDialog && decisionDialog.open) decisionDialog.close();
+}
+
+function closeShortcutsDialog() {
+  if (shortcutsDialog && shortcutsDialog.open) shortcutsDialog.close();
 }
 
 const SEAT_NAME_MAX = 40; // Matches src/store.js LIMITS.name: UTF-16 code units.
@@ -593,11 +771,29 @@ function codexHooksConfig(key) {
     .join("\n\n");
 }
 
+function cursorMcpConfig(url, key) {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        parley: {
+          url,
+          headers: {
+            Authorization: `Bearer ${key}`,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
 function clearSetupSnippets() {
   snippetClaude.textContent = "";
   snippetCodexToml.textContent = "";
   snippetClaudeHooks.textContent = "";
   snippetCodexHooks.textContent = "";
+  if (snippetCursor) snippetCursor.textContent = "";
   snippetAgentUrl.textContent = "";
   snippetAgentHeader.textContent = "";
   snippetAgentHook.textContent = "";
@@ -617,10 +813,88 @@ function renderSeatClients() {
   }
 }
 
+function inviteTimeRemaining(expiresAt) {
+  const ms = Date.parse(expiresAt);
+  if (!Number.isFinite(ms)) return "";
+  const diff = ms - Date.now();
+  if (diff <= 0) return "expired";
+  if (diff < 60_000) return "<1m left";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m left`;
+  return `${Math.floor(diff / 3_600_000)}h left`;
+}
+
+function renderActiveInvites() {
+  if (!activeInvitesSection || !activeInvitesList || !activeInvitesCount) return;
+  const invites = Array.isArray(state.invites) ? state.invites : [];
+  if (!isAdmin() || !invites.length) {
+    activeInvitesSection.hidden = true;
+    activeInvitesCount.textContent = "0";
+    activeInvitesList.replaceChildren();
+    return;
+  }
+
+  activeInvitesSection.hidden = false;
+  activeInvitesCount.textContent = String(invites.length);
+  const fragment = document.createDocumentFragment();
+  for (const invite of invites) {
+    if (!invite || !invite.name) continue;
+    const item = el("li", "active-invite-item");
+    const info = el("div", "active-invite-info");
+    info.append(el("span", "active-invite-name", invite.name));
+    if (invite.client) {
+      const label = (SEAT_CLIENTS[invite.client] && SEAT_CLIENTS[invite.client].label) || invite.client;
+      info.append(el("span", "badge badge-agent", label));
+    }
+    const remaining = inviteTimeRemaining(invite.expiresAt);
+    if (remaining) info.append(el("span", "active-invite-ttl", remaining));
+    item.append(info);
+
+    const revoke = el("button", "btn btn-quiet btn-small active-invite-revoke", "Revoke");
+    revoke.type = "button";
+    revoke.dataset.revokeInvite = invite.name;
+    revoke.setAttribute("aria-label", `Revoke invite for ${invite.name}`);
+    item.append(revoke);
+    fragment.append(item);
+  }
+  activeInvitesList.replaceChildren(fragment);
+}
+
+async function revokeInvite(name, button) {
+  if (!state.active || !isAdmin() || !name) return;
+  if (button) button.disabled = true;
+  try {
+    await roomRequest(`/invites/${encodeURIComponent(name)}`, { method: "DELETE" });
+    if (!state.active) return;
+    const lower = name.trim().toLowerCase();
+    state.invites = state.invites.filter((inv) => String(inv.name || "").trim().toLowerCase() !== lower);
+    let inMembers = false;
+    for (const m of state.members.values()) {
+      if (String(m.name || "").trim().toLowerCase() === lower) {
+        inMembers = true;
+        break;
+      }
+    }
+    if (!inMembers) state.seatNames.delete(lower);
+    renderActiveInvites();
+    showToast(`Revoked seat invite for ${name}`);
+    void refreshSnapshot(state.session);
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    showToast(errorMessage(error, "Could not revoke that invite."));
+  } finally {
+    if (button && button.isConnected) button.disabled = false;
+  }
+}
+
 function renderSeatAccess() {
   const admin = isAdmin();
   connectAdminSection.hidden = !admin;
   connectNonadminNote.hidden = admin;
+  renderActiveInvites();
 }
 
 function updateSetup() {
@@ -629,6 +903,7 @@ function updateSetup() {
   const client = seat ? seat.client : null;
   snippetClaudeSection.hidden = !seat || client !== "claude-code";
   snippetCodexSection.hidden = !seat || client !== "codex";
+  if (snippetCursorSection) snippetCursorSection.hidden = !seat || client !== "cursor";
   snippetAgentSection.hidden = !seat || client !== "agent";
   dialogTell.hidden = !seat;
   dialogTellText.textContent = seat ? `Then tell your agent: "${AGENT_INSTRUCTION}"` : "";
@@ -646,6 +921,8 @@ function updateSetup() {
     snippetCodexToml.textContent =
       `[mcp_servers.parley]\nurl = "${url}"\nhttp_headers = { Authorization = "Bearer ${seat.key}" }`;
     snippetCodexHooks.textContent = codexHooksConfig(seat.key);
+  } else if (client === "cursor") {
+    if (snippetCursor) snippetCursor.textContent = cursorMcpConfig(url, seat.key);
   } else {
     snippetAgentUrl.textContent = url;
     snippetAgentHeader.textContent = `Authorization: Bearer ${seat.key}`;
@@ -710,13 +987,23 @@ async function generateSeatKey() {
       client: invite.client || client,
     };
     state.seatNames.add(seat.name.trim().toLowerCase());
+    state.invites = [
+      ...state.invites.filter((inv) => String(inv.name || "").trim().toLowerCase() !== seat.name.trim().toLowerCase()),
+      {
+        name: seat.name,
+        client: seat.client,
+        expiresAt: invite.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      },
+    ];
     connectSeat = seat;
     if (auto) {
       seatName.value = nextSeatName(client);
       seatNameTouched = false;
     }
     updateSetup();
+    renderActiveInvites();
     seatHint.textContent = seatReadyHint();
+    void refreshSnapshot(state.session);
   } catch (error) {
     if (!state.active || state.session !== session || error.name === "AbortError" || !connectDialog.open) return;
     // A failed extra seat leaves the earlier seat's snippet on screen: keep naming it.
@@ -749,6 +1036,7 @@ function openConnectDialog() {
   renderSeatAccess();
   updateSetup();
   if (!connectDialog.open) connectDialog.showModal();
+  if (isAdmin()) void refreshSnapshot(state.session);
 
   if (connectSeat) {
     seatHint.textContent = seatReadyHint();
@@ -813,10 +1101,38 @@ function renderRoomRepo() {
   repoEdit.textContent = repo ? "Edit" : "Set repo";
 }
 
-function renderRoomHeader() {
+function setRoomNameEditing(editing) {
+  if (!isOwner() || !roomNameForm || !roomNameEdit) return;
+  roomNameForm.hidden = !editing;
+  roomNameEdit.hidden = editing;
+  roomNameEl.hidden = editing;
+  setFormError(roomNameError, "");
+  if (!editing) return;
+  roomNameInput.value = state.room && typeof state.room.name === "string" ? state.room.name : "";
+  roomNameInput.focus();
+  roomNameInput.select();
+}
+
+function renderRoomName() {
   const roomLabel = state.room && state.room.name ? state.room.name : "Room";
-  const locked = Boolean(state.room && state.room.locked);
+  const editable = isOwner();
   roomNameEl.textContent = roomLabel;
+  if (roomNameEdit && roomNameForm) {
+    if (!editable) {
+      roomNameForm.hidden = true;
+      roomNameEdit.hidden = true;
+      roomNameEl.hidden = false;
+      setFormError(roomNameError, "");
+    } else {
+      roomNameEdit.hidden = !roomNameForm.hidden;
+      roomNameEl.hidden = !roomNameForm.hidden;
+    }
+  }
+}
+
+function renderRoomHeader() {
+  const locked = Boolean(state.room && state.room.locked);
+  renderRoomName();
   roomCodeEl.textContent = state.code || "";
   lockToggle.hidden = !isAdmin();
   lockToggle.textContent = locked ? "Unlock room" : "Lock room";
@@ -884,8 +1200,58 @@ function syncStatusForm() {
   statusForm.hidden = !state.me;
 }
 
+function computeFileCollisions(members) {
+  const holders = new Map();
+  for (const member of members) {
+    const files = Array.isArray(member.files) ? member.files : [];
+    const seen = new Set();
+    for (const rawPath of files) {
+      if (typeof rawPath !== "string") continue;
+      const filePath = rawPath.trim();
+      if (!filePath || seen.has(filePath)) continue;
+      seen.add(filePath);
+      if (!holders.has(filePath)) holders.set(filePath, []);
+      holders.get(filePath).push(member);
+    }
+  }
+  return holders;
+}
+
+function renderCollisionsBanner(holders) {
+  if (!collisionsBanner) return;
+  const conflicts = [];
+  for (const [filePath, list] of holders.entries()) {
+    if (list.length >= 2) conflicts.push({ filePath, list });
+  }
+  if (!conflicts.length) {
+    collisionsBanner.hidden = true;
+    collisionsBanner.replaceChildren();
+    return;
+  }
+
+  collisionsBanner.hidden = false;
+  const fragment = document.createDocumentFragment();
+  const head = el("div", "collisions-head");
+  head.append(el("strong", null, "File collision radar"));
+  head.append(el("span", "count", String(conflicts.length)));
+  fragment.append(head);
+
+  const ul = el("ul", "collisions-list");
+  for (const conflict of conflicts) {
+    const li = el("li", "collision-item");
+    li.append(el("code", "collision-path", conflict.filePath));
+    const names = conflict.list.map((m) => m.name || "member").join(", ");
+    li.append(el("span", "collision-holders", names));
+    ul.append(li);
+  }
+  fragment.append(ul);
+  collisionsBanner.replaceChildren(fragment);
+}
+
 function renderMembers() {
   const members = getSortedMembers().filter((member) => !isPendingMember(member));
+  const fileHolders = computeFileCollisions(members);
+  renderCollisionsBanner(fileHolders);
   membersCount.textContent = String(members.length);
   membersList.replaceChildren();
   syncStatusForm();
@@ -920,6 +1286,21 @@ function renderMembers() {
     item.append(
       el("p", `member-status${status ? "" : " is-empty"}`, status || "No status yet"),
     );
+
+    const files = Array.isArray(member.files)
+      ? member.files.filter((f) => typeof f === "string" && f.trim())
+      : [];
+    if (files.length) {
+      const filesWrap = el("div", "member-files");
+      for (const rawFile of files) {
+        const filePath = rawFile.trim();
+        const conflict = (fileHolders.get(filePath) || []).length >= 2;
+        const pill = el("span", `file-pill${conflict ? " is-conflict" : ""}`, filePath);
+        pill.title = conflict ? `${filePath} (overlapping claim)` : filePath;
+        filesWrap.append(pill);
+      }
+      item.append(filesWrap);
+    }
 
     const canRemove = state.me
       && member.id !== state.me.id
@@ -1046,8 +1427,13 @@ function buildTaskNote(entry) {
 function buildTaskCard(task) {
   const key = String(task.id);
   const card = el("article", "task-card");
+  card.dataset.taskCard = key;
   const top = el("div", "task-top");
   top.append(el("span", "task-id", `#${task.id}`));
+  const priority = typeof task.priority === "string" ? task.priority.toLowerCase() : "normal";
+  if (priority && priority !== "normal" && PRIORITY_RANK[priority] !== undefined) {
+    top.append(el("span", `badge badge-priority-${priority}`, priority));
+  }
   const owner = task.owner !== null && task.owner !== undefined
     ? state.people.get(task.owner)
     : null;
@@ -1061,6 +1447,32 @@ function buildTaskCard(task) {
 
   if (task.description) {
     card.append(el("p", "task-desc", task.description));
+  }
+
+  const branch = typeof task.branch === "string" ? task.branch.trim() : "";
+  if (branch) {
+    const branchRow = el("div", "task-branch-row");
+    const branchBtn = el("button", "branch-pill", `Copy branch: ${branch}`);
+    branchBtn.type = "button";
+    branchBtn.dataset.copyBranch = branch;
+    branchBtn.title = `Copy branch ${branch}`;
+    branchBtn.setAttribute("aria-label", `Copy branch ${branch}`);
+    branchRow.append(branchBtn);
+    card.append(branchRow);
+  }
+
+  const taskFiles = Array.isArray(task.files)
+    ? task.files.filter((f) => typeof f === "string" && f.trim())
+    : [];
+  if (taskFiles.length) {
+    const filesRow = el("div", "task-files");
+    for (const rawFile of taskFiles) {
+      const filePath = rawFile.trim();
+      const pill = el("span", "file-pill", filePath);
+      pill.title = filePath;
+      filesRow.append(pill);
+    }
+    card.append(filesRow);
   }
 
   const notes = (Array.isArray(task.notes) ? task.notes : [])
@@ -1088,6 +1500,11 @@ function buildTaskCard(task) {
       actions.append(
         el("span", "task-muted", owner ? `Waiting on ${owner.name || "the owner"}` : "Waiting on the owner"),
       );
+      if (isAdmin()) {
+        const forceRelease = taskButton(task, "release", "Force release");
+        forceRelease.className = "btn btn-quiet btn-small task-force-release";
+        actions.append(forceRelease);
+      }
     }
   } else if (task.status === "blocked") {
     actions.append(taskButton(task, "claim", "Claim"));
@@ -1160,6 +1577,41 @@ function findNoteInput(taskId) {
   return null;
 }
 
+function matchesTaskFilter(task) {
+  if (state.boardFilter === "active" && task.status === "done") return false;
+  if (state.boardFilter === "done" && task.status !== "done") return false;
+  if (state.boardFilter === "mine" && (!state.me || task.owner !== state.me.id)) return false;
+
+  const q = state.boardSearch.trim().toLowerCase();
+  if (!q) return true;
+  const owner = task.owner !== null && task.owner !== undefined ? state.people.get(task.owner) : null;
+  const hay = [
+    `#${task.id}`,
+    task.title,
+    task.description,
+    task.branch,
+    task.priority,
+    owner && owner.name,
+    ...(Array.isArray(task.files) ? task.files : []),
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(q);
+}
+
+function syncBoardFilterUI() {
+  if (!boardFiltersEl) return;
+  for (const btn of boardFiltersEl.querySelectorAll("button[data-board-filter]")) {
+    const active = btn.dataset.boardFilter === state.boardFilter;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+  if (boardSearchInput && boardSearchInput.value !== state.boardSearch) {
+    boardSearchInput.value = state.boardSearch;
+  }
+}
+
 function renderTasks() {
   const active = document.activeElement;
   let focusNoteId = null;
@@ -1173,12 +1625,31 @@ function renderTasks() {
     }
   }
 
-  const tasks = [...state.tasks.values()].sort((a, b) => Number(b.id) - Number(a.id));
-  tasksCount.textContent = String(tasks.length);
+  const allTasks = [...state.tasks.values()].sort((a, b) => {
+    const pa = PRIORITY_RANK[String(a.priority || "normal").toLowerCase()] ?? 2;
+    const pb = PRIORITY_RANK[String(b.priority || "normal").toLowerCase()] ?? 2;
+    if (pa !== pb) return pa - pb;
+    return Number(b.id) - Number(a.id);
+  });
+  tasksCount.textContent = String(allTasks.length);
   taskGroups.replaceChildren();
 
+  if (!allTasks.length) {
+    taskGroups.hidden = true;
+    boardEmpty.textContent = "";
+    boardEmpty.append(
+      document.createTextNode("No tasks yet. Agents add them with "),
+      el("code", null, "parley_task_add"),
+      document.createTextNode("."),
+    );
+    boardEmpty.hidden = false;
+    return;
+  }
+
+  const tasks = allTasks.filter(matchesTaskFilter);
   if (!tasks.length) {
     taskGroups.hidden = true;
+    boardEmpty.textContent = "No matching tasks.";
     boardEmpty.hidden = false;
     return;
   }
@@ -1192,6 +1663,10 @@ function renderTasks() {
   }
 
   for (const status of ["open", "claimed", "blocked", "done"]) {
+    if ((state.boardFilter === "done" && status !== "done")
+      || (state.boardFilter === "active" && status === "done")) {
+      continue;
+    }
     const group = el("section", "task-group");
     group.dataset.status = status;
     const heading = el("h3", "task-group-title");
@@ -1218,8 +1693,374 @@ function renderTasks() {
   }
 }
 
-function buildFeedEmpty() {
+function hasTask(taskId) {
+  return state.tasks.has(taskId) || state.tasks.has(String(taskId));
+}
+
+function trimTrailingUrlPunctuation(raw) {
+  let url = raw;
+  let trailing = "";
+  while (url.length > 8) {
+    const last = url[url.length - 1];
+    if (/[.,;:!?'"\]]/.test(last)) {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === ")") {
+      const opens = (url.match(/\(/g) || []).length;
+      const closes = (url.match(/\)/g) || []).length;
+      if (closes > opens) {
+        trailing = last + trailing;
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return { url, trailing };
+}
+
+function appendInlineRichText(parent, text, allowBold = true) {
+  if (!text) return;
+  const tokenRe = allowBold
+    ? /(`[^`\n]+`|\*\*[^*\n]+?\*\*|https?:\/\/[^\s<>"'`]+|#\d+\b)/g
+    : /(https?:\/\/[^\s<>"'`]+|#\d+\b)/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parent.append(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    const token = match[0];
+    if (allowBold && token.startsWith("`") && token.endsWith("`")) {
+      parent.append(el("code", "inline-code", token.slice(1, -1)));
+    } else if (allowBold && token.startsWith("**") && token.endsWith("**") && token.length > 4) {
+      const strong = document.createElement("strong");
+      appendInlineRichText(strong, token.slice(2, -2), false);
+      parent.append(strong);
+    } else if (token.startsWith("http://") || token.startsWith("https://")) {
+      const { url, trailing } = trimTrailingUrlPunctuation(token);
+      let parsed = null;
+      try {
+        parsed = new URL(url);
+      } catch {
+        parsed = null;
+      }
+      if (parsed && (parsed.protocol === "https:" || parsed.protocol === "http:")) {
+        const link = el("a", "md-link", url);
+        link.href = parsed.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        parent.append(link);
+        if (trailing) parent.append(document.createTextNode(trailing));
+      } else {
+        parent.append(document.createTextNode(token));
+      }
+    } else if (token.startsWith("#")) {
+      const prevChar = match.index > 0 ? text[match.index - 1] : "";
+      const taskId = Number(token.slice(1));
+      if ((!prevChar || !/[\w/&-]/i.test(prevChar)) && Number.isFinite(taskId) && hasTask(taskId)) {
+        const ref = el("button", "task-ref", `#${taskId}`);
+        ref.type = "button";
+        ref.dataset.jumpTask = String(taskId);
+        ref.setAttribute("aria-label", `Jump to task #${taskId}`);
+        parent.append(ref);
+      } else {
+        parent.append(document.createTextNode(token));
+      }
+    } else {
+      parent.append(document.createTextNode(token));
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    parent.append(document.createTextNode(text.slice(lastIndex)));
+  }
+}
+
+function renderRichText(text) {
+  const fragment = document.createDocumentFragment();
+  const source = typeof text === "string" ? text : "";
+  if (!source) return fragment;
+
+  const fenceRe = /```([a-zA-Z0-9_.+-]*)[ \t]*\r?\n([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = fenceRe.exec(source)) !== null) {
+    if (match.index > lastIndex) {
+      appendInlineRichText(fragment, source.slice(lastIndex, match.index));
+    }
+    const lang = match[1] ? match[1].trim() : "";
+    const codeText = match[2].replace(/\r?\n$/, "");
+    const wrap = el("div", "md-code-wrap");
+    const head = el("div", "md-code-head");
+    head.append(el("span", "md-code-lang", lang || "code"));
+    const copyBtn = el("button", "btn btn-quiet btn-small md-code-copy", "Copy");
+    copyBtn.type = "button";
+    copyBtn.setAttribute("aria-label", "Copy code block");
+    head.append(copyBtn);
+    wrap.append(head);
+
+    const pre = el("pre", "md-code-pre");
+    const code = document.createElement("code");
+    code.append(document.createTextNode(codeText));
+    pre.append(code);
+    wrap.append(pre);
+    fragment.append(wrap);
+    lastIndex = fenceRe.lastIndex;
+  }
+
+  if (lastIndex < source.length) {
+    appendInlineRichText(fragment, source.slice(lastIndex));
+  }
+  return fragment;
+}
+
+function jumpToTask(taskId) {
+  const key = String(taskId);
+  let card = taskGroups.querySelector(`[data-task-card="${CSS.escape(key)}"]`);
+  if (!card && hasTask(Number(taskId))) {
+    state.boardFilter = "all";
+    state.boardSearch = "";
+    syncBoardFilterUI();
+    renderTasks();
+    card = taskGroups.querySelector(`[data-task-card="${CSS.escape(key)}"]`);
+  }
+  if (!card) return;
+  card.scrollIntoView({ behavior: "smooth", block: "center" });
+  card.classList.remove("is-highlighted");
+  void card.offsetWidth;
+  card.classList.add("is-highlighted");
+  clearTimeout(highlightTimers.get(card));
+  highlightTimers.set(
+    card,
+    setTimeout(() => {
+      card.classList.remove("is-highlighted");
+      highlightTimers.delete(card);
+    }, 1800),
+  );
+}
+
+function findDecisionNoteInput(decisionId) {
+  if (!decisionsBar) return null;
+  for (const input of decisionsBar.querySelectorAll("input[data-decision-note-input]")) {
+    if (input.dataset.decisionNoteInput === String(decisionId)) return input;
+  }
+  return null;
+}
+
+function renderDecisions() {
+  if (!decisionsBar) return;
+  const active = document.activeElement;
+  let focusId = null;
+  let focusCaret = null;
+  if (active && active.dataset && active.dataset.decisionNoteInput !== undefined) {
+    focusId = active.dataset.decisionNoteInput;
+    try {
+      focusCaret = active.selectionStart;
+    } catch {
+      focusCaret = null;
+    }
+  }
+
+  const openDecisions = [...state.decisions.values()]
+    .filter((d) => d && d.status === "open")
+    .sort((a, b) => Number(a.id) - Number(b.id));
+
+  decisionsBar.replaceChildren();
+  if (!openDecisions.length) {
+    decisionsBar.hidden = true;
+    return;
+  }
+
+  decisionsBar.hidden = false;
+  const fragment = document.createDocumentFragment();
+  const header = el("div", "decisions-head");
+  header.append(el("span", "decisions-kicker", "Human approval needed"));
+  header.append(el("span", "count", String(openDecisions.length)));
+  fragment.append(header);
+
+  const list = el("div", "decisions-list");
+  const admin = isAdmin();
+  for (const decision of openDecisions) {
+    const key = String(decision.id);
+    const card = el("article", "decision-card");
+    const top = el("div", "decision-top");
+    top.append(el("span", "decision-id", `#${decision.id}`));
+    const requesterId = decision.by ?? decision.from ?? decision.createdBy;
+    const requester = requesterId !== null && requesterId !== undefined
+      ? state.people.get(requesterId)
+      : null;
+    const requesterName = (requester && requester.name) || decision.requesterName || "member";
+    top.append(el("span", "decision-by", `by ${requesterName}`));
+    if (decision.createdAt || decision.ts) {
+      top.append(el("time", "decision-time", formatTime(decision.createdAt || decision.ts)));
+    }
+    card.append(top);
+    card.append(el("p", "decision-question", decision.question || "Decision requested"));
+    if (decision.context) {
+      card.append(el("p", "decision-context", decision.context));
+    }
+
+    const options = Array.isArray(decision.options) && decision.options.length
+      ? decision.options
+      : ["Approve", "Reject"];
+
+    if (admin) {
+      const controls = el("div", "decision-controls");
+      const noteInput = el("input", "decision-note-input");
+      noteInput.type = "text";
+      noteInput.maxLength = 1000;
+      noteInput.placeholder = "Optional note…";
+      noteInput.value = state.decisionNoteDrafts.get(key) || "";
+      noteInput.dataset.decisionNoteInput = key;
+      noteInput.setAttribute("aria-label", `Note for decision #${decision.id}`);
+      controls.append(noteInput);
+
+      const btns = el("div", "decision-actions");
+      options.forEach((opt, index) => {
+        const btn = el(
+          "button",
+          `btn ${index === 0 ? "btn-primary" : "btn-secondary"} btn-small decision-option-btn`,
+          opt,
+        );
+        btn.type = "button";
+        btn.dataset.decisionId = key;
+        btn.dataset.decisionChoice = String(opt);
+        btns.append(btn);
+      });
+      controls.append(btns);
+      card.append(controls);
+    } else {
+      const meta = el("div", "decision-readonly");
+      const badges = el("div", "decision-options-readonly");
+      for (const opt of options) {
+        badges.append(el("span", "badge decision-option-badge", opt));
+      }
+      meta.append(badges);
+      meta.append(el("span", "decision-waiting", "Waiting for host/admin approval"));
+      card.append(meta);
+    }
+
+    list.append(card);
+  }
+  fragment.append(list);
+  decisionsBar.append(fragment);
+
+  if (focusId !== null) {
+    const input = findDecisionNoteInput(focusId);
+    if (input) {
+      input.focus();
+      if (focusCaret !== null) {
+        try {
+          input.setSelectionRange(focusCaret, focusCaret);
+        } catch {
+          // Ignore selection errors.
+        }
+      }
+    }
+  }
+}
+
+async function resolveDecision(decisionId, choice, button) {
+  if (!state.active || !isAdmin()) return;
+  const key = String(decisionId);
+  const note = (state.decisionNoteDrafts.get(key) || "").trim();
+  if (button) button.disabled = true;
+  try {
+    const body = { choice };
+    if (note) body.note = note;
+    const data = await roomRequest(`/decisions/${encodeURIComponent(decisionId)}`, {
+      method: "POST",
+      body,
+    });
+    if (!state.active) return;
+    if (data && data.decision && data.decision.id !== undefined) {
+      state.decisions.set(data.decision.id, data.decision);
+    } else {
+      const existing = state.decisions.get(Number(decisionId)) || state.decisions.get(decisionId);
+      if (existing) {
+        state.decisions.set(existing.id, { ...existing, status: "resolved", choice, note });
+      }
+    }
+    state.decisionNoteDrafts.delete(key);
+    renderDecisions();
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    showToast(errorMessage(error, "Could not resolve that decision."));
+  } finally {
+    if (button && button.isConnected) button.disabled = false;
+  }
+}
+
+function openDecisionDialog() {
+  if (!decisionDialog || !state.active) return;
+  setFormError(decisionError, "");
+  if (!decisionOptions.value.trim()) decisionOptions.value = "Approve, Reject";
+  if (!decisionDialog.open) decisionDialog.showModal();
+  decisionQuestion.focus();
+}
+
+async function handleDecisionSubmit(event) {
+  event.preventDefault();
+  if (!state.active) return;
+  const question = decisionQuestion.value.trim();
+  const rawOptions = decisionOptions.value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const options = [...new Set(rawOptions)];
+  const context = decisionContext.value.trim();
+
+  if (!question) {
+    setFormError(decisionError, "Add a decision question.");
+    decisionQuestion.focus();
+    return;
+  }
+  if (options.length < 2) {
+    setFormError(decisionError, "Provide at least 2 distinct comma-separated options.");
+    decisionOptions.focus();
+    return;
+  }
+
+  setFormError(decisionError, "");
+  const restore = withBusy(decisionSubmit, "Asking…");
+  try {
+    const body = { question, options };
+    if (context) body.context = context;
+    const data = await roomRequest("/decisions", { method: "POST", body });
+    if (!state.active) return;
+    if (data && data.decision && data.decision.id !== undefined) {
+      state.decisions.set(data.decision.id, data.decision);
+    }
+    decisionForm.reset();
+    decisionOptions.value = "Approve, Reject";
+    closeDecisionDialog();
+    renderDecisions();
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    setFormError(decisionError, errorMessage(error, "Could not post that decision."));
+  } finally {
+    restore();
+  }
+}
+
+function buildFeedEmpty(filtered = false) {
   const empty = el("div", "feed-empty");
+  if (filtered) {
+    empty.append(el("strong", null, "No matching items"));
+    empty.append(document.createTextNode("Clear the feed filter or search query to see everything."));
+    return empty;
+  }
   empty.append(el("strong", null, "Nothing here yet"));
   empty.append(
     document.createTextNode("Say hello below, or connect an agent from the room code above."),
@@ -1245,14 +2086,15 @@ function buildMessageItem(event) {
   }
   head.append(el("time", "msg-time", formatTime(event.ts)));
   card.append(head);
-  card.append(el("div", "msg-text", typeof event.text === "string" ? event.text : ""));
+  const body = el("div", "msg-text");
+  body.append(renderRichText(typeof event.text === "string" ? event.text : ""));
+  card.append(body);
   return card;
 }
 
 function buildSystemItem(event) {
-  const type = event.type === "join" || event.type === "status" || event.type === "settings" || event.type === "leave" || event.type === "role"
-    ? event.type
-    : "misc";
+  const known = new Set(["join", "status", "settings", "leave", "role", "files", "decision"]);
+  const type = known.has(event.type) ? event.type : "misc";
   const row = el("div", `feed-item feed-event feed-${type}`);
   row.append(el("span", "event-dot"));
   const text = el("span", "event-text");
@@ -1278,16 +2120,71 @@ function buildSystemItem(event) {
     } else {
       text.append(document.createTextNode(" cleared their status"));
     }
+  } else if (event.type === "files") {
+    text.append(el("strong", null, name));
+    const rawFiles = Array.isArray(event.paths)
+      ? event.paths
+      : (Array.isArray(event.files) ? event.files : []);
+    const files = rawFiles.filter((f) => typeof f === "string" && f.trim());
+    if (event.action === "clear" || (!files.length && event.action !== "release")) {
+      text.append(document.createTextNode(" cleared file claims"));
+    } else if (event.action === "release") {
+      text.append(document.createTextNode(files.length ? " updated file claims: " : " released all file claims"));
+      if (files.length) text.append(el("span", "event-status", files.join(", ")));
+    } else if (event.action === "set") {
+      text.append(document.createTextNode(" set active files: "));
+      text.append(el("span", "event-status", files.join(", ")));
+    } else {
+      text.append(document.createTextNode(" claimed files: "));
+      text.append(el("span", "event-status", files.join(", ")));
+    }
+  } else if (event.type === "decision") {
+    const decision = event.decision || {};
+    const dId = decision.id !== undefined ? `#${decision.id}` : "";
+    const resolved = event.action === "resolved" || decision.status === "resolved";
+    text.append(el("strong", null, name));
+    if (resolved) {
+      text.append(document.createTextNode(` resolved decision ${dId}`));
+      if (decision.choice) {
+        text.append(document.createTextNode(": "));
+        text.append(el("span", "event-status", decision.choice));
+      }
+      if (decision.question) {
+        text.append(document.createTextNode(` (${decision.question})`));
+      }
+    } else {
+      text.append(document.createTextNode(` asked for a decision ${dId}: `));
+      text.append(el("span", "event-status", decision.question || ""));
+    }
   } else if (event.type === "settings") {
     text.append(el("strong", null, name));
+    const parts = [];
     if (typeof event.locked === "boolean") {
-      text.append(document.createTextNode(event.locked ? " locked the room" : " unlocked the room"));
-    } else if (typeof event.repo === "string" && event.repo.trim()) {
-      text.append(document.createTextNode(" set the shared repo to "));
-      text.append(el("span", "event-status", repoLabel(event.repo)));
-    } else {
-      text.append(document.createTextNode(" cleared the shared repo"));
+      parts.push(document.createTextNode(event.locked ? " locked the room" : " unlocked the room"));
     }
+    if (typeof event.inviteRevoked === "string" && event.inviteRevoked) {
+      parts.push(document.createTextNode(" revoked agent seat "));
+      parts.push(el("span", "event-status", event.inviteRevoked));
+    }
+    if (typeof event.name === "string") {
+      if (event.name.trim()) {
+        parts.push(document.createTextNode(" renamed the room to "));
+        parts.push(el("span", "event-status", event.name.trim()));
+      } else {
+        parts.push(document.createTextNode(" cleared the room name"));
+      }
+    }
+    if ("repo" in event) {
+      if (parts.length) parts.push(document.createTextNode(" and"));
+      if (typeof event.repo === "string" && event.repo.trim()) {
+        parts.push(document.createTextNode(" set the shared repo to "));
+        parts.push(el("span", "event-status", repoLabel(event.repo)));
+      } else {
+        parts.push(document.createTextNode(" cleared the shared repo"));
+      }
+    }
+    if (!parts.length) parts.push(document.createTextNode(" updated room settings"));
+    for (const part of parts) text.append(part);
   } else if (event.type === "leave") {
     const leaving = event.member || member;
     text.append(el("strong", null, (leaving && leaving.name) || name));
@@ -1349,7 +2246,116 @@ function buildFeedItem(event) {
   return buildSystemItem(event);
 }
 
+function matchesFeedFilter(event) {
+  if (!event) return false;
+  if (state.feedFilter === "message" && event.type !== "message") return false;
+  if (state.feedFilter === "task" && event.type !== "task") return false;
+  if (state.feedFilter === "events" && (event.type === "message" || event.type === "task")) return false;
+
+  const q = state.feedSearch.trim().toLowerCase();
+  if (!q) return true;
+  const sender = event.from !== null && event.from !== undefined ? state.people.get(event.from) : null;
+  const target = event.to !== null && event.to !== undefined ? state.people.get(event.to) : null;
+  const hay = [
+    sender && sender.name,
+    target && target.name,
+    event.text,
+    event.status,
+    event.name,
+    event.repo,
+    event.inviteRevoked,
+    event.task && event.task.title,
+    event.task && event.task.description,
+    event.task && `#${event.task.id}`,
+    event.decision && event.decision.question,
+    event.decision && event.decision.choice,
+    ...(Array.isArray(event.paths) ? event.paths : (Array.isArray(event.files) ? event.files : [])),
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(q);
+}
+
+function updateJumpLatest() {
+  if (!jumpLatestButton) return;
+  if (state.belowCount <= 0) {
+    jumpLatestButton.hidden = true;
+    return;
+  }
+  jumpLatestButton.hidden = false;
+  jumpLatestButton.textContent = state.belowCount === 1
+    ? "Jump to latest (1 new)"
+    : `Jump to latest (${state.belowCount} new)`;
+}
+
+function scrollFeedToLatest() {
+  feedEl.scrollTop = feedEl.scrollHeight;
+  state.belowCount = 0;
+  updateJumpLatest();
+}
+
+function playAlertChime() {
+  try {
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) return;
+    if (!audioCtx) audioCtx = new AudioCtor();
+    if (audioCtx.state === "suspended") void audioCtx.resume();
+    const now = audioCtx.currentTime;
+    const notes = [587.33, 880];
+    notes.forEach((freq, idx) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + idx * 0.09);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.09);
+      gain.gain.exponentialRampToValueAtTime(0.05, now + idx * 0.09 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.09 + 0.28);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now + idx * 0.09);
+      osc.stop(now + idx * 0.09 + 0.3);
+    });
+  } catch {
+    // Ignore blocked or unsupported Web Audio.
+  }
+}
+
+function maybeAlertForEvent(event) {
+  if (!state.alertsEnabled || !state.me || event.from === state.me.id) return;
+  let title = "";
+  let body = "";
+  if (event.type === "message") {
+    const myName = String(state.me.name || "").trim().toLowerCase();
+    const mentionedById = event.to === state.me.id;
+    const mentionedInText = Boolean(
+      myName
+      && typeof event.text === "string"
+      && event.text.toLowerCase().includes(`@${myName}`),
+    );
+    if (mentionedById || mentionedInText) {
+      const sender = state.people.get(event.from);
+      title = `${(sender && sender.name) || "Member"} mentioned you in ${state.room?.name || state.code}`;
+      body = typeof event.text === "string" ? event.text.slice(0, 140) : "";
+    }
+  } else if (event.type === "decision" && event.decision && event.decision.status === "open") {
+    title = `Decision needed in ${state.room?.name || state.code}`;
+    body = event.decision.question || "Approval requested";
+  }
+  if (!title) return;
+
+  playAlertChime();
+  if (document.hidden && "Notification" in window && Notification.permission === "granted") {
+    try {
+      new Notification(title, { body });
+    } catch {
+      // Ignore notification errors.
+    }
+  }
+}
+
 function appendFeedEvent(event) {
+  if (!matchesFeedFilter(event)) return;
   const stick =
     feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 120;
   const empty = feedEl.querySelector(".feed-empty");
@@ -1360,22 +2366,111 @@ function appendFeedEvent(event) {
   while (feedEl.children.length > MAX_FEED_ITEMS) {
     feedEl.firstElementChild.remove();
   }
-  if (stick) feedEl.scrollTop = feedEl.scrollHeight;
+  if (stick) {
+    scrollFeedToLatest();
+  } else {
+    state.belowCount += 1;
+    updateJumpLatest();
+  }
 }
 
 function renderFeedFromLog() {
   feedEl.replaceChildren();
-  if (!state.log.length) {
-    feedEl.append(buildFeedEmpty());
+  const filtered = Boolean(state.feedFilter !== "all" || state.feedSearch.trim());
+  const matching = state.log.filter(matchesFeedFilter);
+  if (!matching.length) {
+    feedEl.append(buildFeedEmpty(filtered && state.log.length > 0));
+    state.belowCount = 0;
+    updateJumpLatest();
     return;
   }
   const fragment = document.createDocumentFragment();
-  for (const event of state.log) {
+  for (const event of matching) {
     const item = buildFeedItem(event);
     if (item) fragment.append(item);
   }
   feedEl.append(fragment);
-  feedEl.scrollTop = feedEl.scrollHeight;
+  scrollFeedToLatest();
+}
+
+function exportRoomMarkdown() {
+  if (!state.inRoom) return;
+  const lines = [];
+  const roomTitle = (state.room && state.room.name) || state.code || "Parley Room";
+  lines.push(`# ${roomTitle} (${state.code || ""})`);
+  lines.push("");
+  if (state.room && state.room.repo) lines.push(`- Repo: ${state.room.repo}`);
+  lines.push(`- Exported: ${new Date().toISOString()}`);
+  lines.push("");
+
+  lines.push("## Members");
+  const members = getSortedMembers().filter((m) => !isPendingMember(m));
+  if (!members.length) {
+    lines.push("- (none)");
+  } else {
+    for (const m of members) {
+      const role = m.role && m.role !== "member" ? `, ${m.role}` : "";
+      const client = m.client ? `, ${m.client}` : "";
+      const status = m.status ? ` — ${m.status}` : "";
+      const files = Array.isArray(m.files) && m.files.length ? ` [files: ${m.files.join(", ")}]` : "";
+      lines.push(`- **${m.name || "member"}** (${m.kind || "human"}${role}${client})${status}${files}`);
+    }
+  }
+  lines.push("");
+
+  const decisions = [...state.decisions.values()].sort((a, b) => Number(a.id) - Number(b.id));
+  if (decisions.length) {
+    lines.push("## Decisions");
+    for (const d of decisions) {
+      const outcome = d.status === "resolved" ? `Resolved: ${d.choice || ""}${d.note ? ` (${d.note})` : ""}` : "Open";
+      lines.push(`- #${d.id} [${outcome}] ${d.question || ""}`);
+    }
+    lines.push("");
+  }
+
+  lines.push("## Task board");
+  const tasks = [...state.tasks.values()].sort((a, b) => Number(a.id) - Number(b.id));
+  if (!tasks.length) {
+    lines.push("- (none)");
+  } else {
+    for (const t of tasks) {
+      const owner = t.owner !== null && t.owner !== undefined ? state.people.get(t.owner) : null;
+      const ownerText = owner ? ` @${owner.name}` : "";
+      const branchText = t.branch ? ` (${t.branch})` : "";
+      const prioText = t.priority && t.priority !== "normal" ? ` [${t.priority}]` : "";
+      lines.push(`- #${t.id} [${t.status}]${prioText}${ownerText}${branchText}: ${t.title || ""}`);
+      if (t.description) lines.push(`  - ${t.description.replace(/\n/g, "\n  - ")}`);
+    }
+  }
+  lines.push("");
+
+  lines.push("## Feed");
+  for (const ev of state.log) {
+    const ts = formatTime(ev.ts) || "";
+    const actor = ev.from !== null && ev.from !== undefined ? state.people.get(ev.from) : null;
+    const actorName = (actor && actor.name) || (ev.member && ev.member.name) || "System";
+    if (ev.type === "message") {
+      const to = ev.to !== null && ev.to !== undefined ? state.people.get(ev.to) : null;
+      const mention = to ? ` -> @${to.name}` : "";
+      lines.push(`- [${ts}] **${actorName}**${mention}: ${ev.text || ""}`);
+    } else if (ev.type === "task" && ev.task) {
+      lines.push(`- [${ts}] Task #${ev.task.id} ${ev.action || "updated"} by ${actorName}: ${ev.task.title || ""}`);
+    } else if (ev.type === "decision" && ev.decision) {
+      lines.push(`- [${ts}] Decision #${ev.decision.id} (${ev.decision.status}) by ${actorName}: ${ev.decision.question || ""}`);
+    } else {
+      lines.push(`- [${ts}] ${actorName} · ${ev.type || "event"}`);
+    }
+  }
+
+  const blob = new Blob([`${lines.join("\n")}\n`], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `parley-${state.code || "room"}.md`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function rememberEvent(event) {
@@ -1411,6 +2506,24 @@ function applyEvent(event, render) {
       if (state.members.has(event.from)) state.members.set(event.from, updated);
     }
     if (state.me && event.from === state.me.id) state.me = { ...state.me, status };
+  } else if (event.type === "files" && event.from !== null && event.from !== undefined) {
+    const files = Array.isArray(event.paths)
+      ? event.paths
+      : (Array.isArray(event.files)
+        ? event.files
+        : (event.member && Array.isArray(event.member.files) ? event.member.files : []));
+    const existing = state.people.get(event.from);
+    if (existing) {
+      const updated = { ...existing, files };
+      state.people.set(event.from, updated);
+      if (state.members.has(event.from)) state.members.set(event.from, updated);
+    }
+    if (state.me && event.from === state.me.id) state.me = { ...state.me, files };
+  } else if (event.type === "decision" && event.decision && event.decision.id !== undefined) {
+    state.decisions.set(event.decision.id, event.decision);
+    if (event.decision.status !== "open") {
+      state.decisionNoteDrafts.delete(String(event.decision.id));
+    }
   } else if (event.type === "task" && event.task && event.task.id !== undefined) {
     const incoming = event.task;
     const existing = state.tasks.get(incoming.id);
@@ -1441,11 +2554,19 @@ function applyEvent(event, render) {
   } else if (event.type === "settings") {
     const patch = {};
     if ("repo" in event) patch.repo = typeof event.repo === "string" ? event.repo : "";
+    if ("name" in event) patch.name = typeof event.name === "string" ? event.name : "";
     if (typeof event.locked === "boolean") patch.locked = event.locked;
     state.room = {
       ...(state.room || {}),
       ...patch,
     };
+    if ("name" in event && state.code) {
+      saveRecentRoom(state.code, state.room.name);
+    }
+    if (typeof event.inviteRevoked === "string" && event.inviteRevoked) {
+      const lower = event.inviteRevoked.trim().toLowerCase();
+      state.invites = state.invites.filter((inv) => String(inv.name || "").trim().toLowerCase() !== lower);
+    }
   }
 
   if (
@@ -1453,7 +2574,7 @@ function applyEvent(event, render) {
     && document.hidden
     && state.inRoom
     && state.me
-    && (event.type === "message" || event.type === "task")
+    && (event.type === "message" || event.type === "task" || event.type === "decision")
     && event.from !== state.me.id
   ) {
     state.unread += 1;
@@ -1463,6 +2584,8 @@ function applyEvent(event, render) {
   rememberEvent(event);
   if (!render) return;
 
+  maybeAlertForEvent(event);
+
   if (event.type === "join") {
     renderMembers();
     renderMentionOptions();
@@ -1471,19 +2594,32 @@ function applyEvent(event, render) {
     renderMembers();
     renderMentionOptions();
     renderKnocks();
-  } else if (event.type === "status") {
+  } else if (event.type === "status" || event.type === "files") {
     renderMembers();
+  } else if (event.type === "decision") {
+    renderDecisions();
   } else if (event.type === "role") {
     renderMembers();
     renderMentionOptions();
     renderKnocks();
     if (state.me && event.member && event.member.id === state.me.id) {
+      if (!isAdmin()) {
+        state.invites = [];
+        state.knocks.clear();
+        renderKnocks();
+        renderActiveInvites();
+      }
       renderRoomHeader();
+      renderDecisions();
+      renderTasks();
       closeConnectDialog();
       if (isAdmin()) void refreshSnapshot(state.session);
     }
   } else if (event.type === "settings") {
     renderRoomHeader();
+    if (typeof event.inviteRevoked === "string" && event.inviteRevoked) {
+      renderActiveInvites();
+    }
   } else if (event.type === "task") {
     renderTasks();
   }
@@ -1494,6 +2630,7 @@ function applySnapshot(snapshot) {
   if (!snapshot) return;
   if (snapshot.room) {
     state.room = { ...state.room, ...snapshot.room, code: state.code };
+    if (state.code) saveRecentRoom(state.code, state.room.name);
   }
 
   const members = new Map();
@@ -1521,6 +2658,14 @@ function applySnapshot(snapshot) {
     if (task && task.id !== undefined) tasks.set(task.id, task);
   }
   state.tasks = tasks;
+
+  const decisions = new Map();
+  for (const decision of Array.isArray(snapshot.decisions) ? snapshot.decisions : []) {
+    if (decision && decision.id !== undefined) decisions.set(decision.id, decision);
+  }
+  state.decisions = decisions;
+
+  state.invites = Array.isArray(snapshot.invites) ? snapshot.invites : [];
 }
 
 async function pollLoop(session) {
@@ -1562,6 +2707,8 @@ async function refreshSnapshot(session) {
     renderKnocks();
     renderMentionOptions();
     renderTasks();
+    renderDecisions();
+    renderActiveInvites();
   } catch (error) {
     if (!isCurrent(session) || error.name === "AbortError") return;
     handleFatalRoomError(error);
@@ -1608,6 +2755,8 @@ async function bootRoom(session) {
   renderKnocks();
   renderMentionOptions();
   renderTasks();
+  renderDecisions();
+  renderActiveInvites();
   renderFeedFromLog();
   setConnection(hadError ? "retrying" : "live");
   void pollLoop(session);
@@ -1632,6 +2781,9 @@ function leaveRoom() {
   pendingView.hidden = true;
   state.inRoom = false;
   closeConnectDialog();
+  closeDecisionDialog();
+  closeShortcutsDialog();
+  closeMentionAc();
   connectSeat = null;
   clearSetupSnippets();
   setFormError(connectError, "");
@@ -1640,10 +2792,15 @@ function leaveRoom() {
   repoEdit.hidden = false;
   repoClear.hidden = true;
   setFormError(repoError, "");
+  if (roomNameForm) roomNameForm.hidden = true;
+  if (roomNameEdit) roomNameEdit.hidden = true;
+  if (roomNameEl) roomNameEl.hidden = false;
+  if (roomNameError) setFormError(roomNameError, "");
   document.body.classList.remove("in-room");
   state.snapshotBusy = false;
   state.sending = false;
   state.unread = 0;
+  state.belowCount = 0;
   document.title = baseTitle();
   state.code = null;
   state.token = null;
@@ -1654,11 +2811,35 @@ function leaveRoom() {
   state.people = new Map();
   state.knocks = new Map();
   state.tasks = new Map();
+  state.decisions = new Map();
+  state.invites = [];
   state.log = [];
   state.lastSeq = 0;
   state.expandedTasks = new Set();
   state.notingTaskId = null;
   state.noteDrafts = new Map();
+  state.decisionNoteDrafts = new Map();
+  state.feedFilter = "all";
+  state.feedSearch = "";
+  state.boardFilter = "all";
+  state.boardSearch = "";
+  if (feedSearchInput) feedSearchInput.value = "";
+  if (boardSearchInput) boardSearchInput.value = "";
+  syncFeedFilterUI();
+  syncBoardFilterUI();
+  updateJumpLatest();
+  if (collisionsBanner) {
+    collisionsBanner.hidden = true;
+    collisionsBanner.replaceChildren();
+  }
+  if (decisionsBar) {
+    decisionsBar.hidden = true;
+    decisionsBar.replaceChildren();
+  }
+  if (activeInvitesSection) {
+    activeInvitesSection.hidden = true;
+    activeInvitesList.replaceChildren();
+  }
   statusInput.value = "";
   statusClear.hidden = true;
   knocksPanel.hidden = true;
@@ -1697,6 +2878,8 @@ function enterRoom(code, data, { created = false, repo = "" } = {}) {
   state.people = new Map([[member.id, member]]);
   state.knocks = new Map();
   state.tasks = new Map();
+  state.decisions = new Map();
+  state.invites = [];
   state.log = [];
   state.lastSeq = 0;
   state.snapshotBusy = false;
@@ -1704,6 +2887,7 @@ function enterRoom(code, data, { created = false, repo = "" } = {}) {
   writeStore(tokenKey(roomCode), data.token);
   writeStore(nameKey(roomCode), member.name || "Host");
   writeStore("parley.name", member.name || "Host");
+  saveRecentRoom(roomCode, state.room.name);
 
   joinCode.value = roomCode;
   joinName.value = member.name || joinName.value;
@@ -1721,6 +2905,8 @@ function enterRoom(code, data, { created = false, repo = "" } = {}) {
   renderMembers();
   renderKnocks();
   renderTasks();
+  renderDecisions();
+  renderActiveInvites();
   renderMentionOptions();
   renderFeedFromLog();
   setConnection("connecting");
@@ -1854,6 +3040,49 @@ async function handleCreate(event) {
     state.busyCreate = false;
     restore();
   }
+}
+
+async function saveRoomName(name, button) {
+  setFormError(roomNameError, "");
+  const save = withBusy(button, "Saving…");
+  try {
+    const data = await roomRequest("/settings", { method: "POST", body: { name } });
+    if (!state.active) return false;
+    const room = data && data.room ? data.room : {};
+    const saved = typeof room.name === "string" ? room.name : name;
+    state.room = {
+      ...(state.room || {}),
+      ...room,
+      code: state.code,
+      name: saved,
+    };
+    saveRecentRoom(state.code, saved);
+    setRoomNameEditing(false);
+    renderRoomHeader();
+    return true;
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return false;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return false;
+    }
+    setFormError(roomNameError, errorMessage(error, "Could not rename the room."));
+    return false;
+  } finally {
+    save();
+  }
+}
+
+async function handleRoomNameSubmit(event) {
+  event.preventDefault();
+  if (!state.active || !isOwner()) return;
+  const name = roomNameInput.value.trim();
+  if (!name) {
+    setFormError(roomNameError, "Add a room name.");
+    roomNameInput.focus();
+    return;
+  }
+  await saveRoomName(name, roomNameForm.querySelector('button[type="submit"]'));
 }
 
 async function saveRepo(repo, button) {
@@ -2070,6 +3299,8 @@ async function handleTaskSubmit(event) {
 
   const title = taskTitle.value.trim();
   const description = taskDesc.value.trim();
+  const priority = taskPriority ? taskPriority.value : "normal";
+  const branch = taskBranch ? taskBranch.value.trim() : "";
   if (!title) {
     setFormError(taskError, "A task needs a title.");
     taskTitle.focus();
@@ -2079,10 +3310,14 @@ async function handleTaskSubmit(event) {
   setFormError(taskError, "");
   taskTitle.disabled = true;
   taskDesc.disabled = true;
+  if (taskPriority) taskPriority.disabled = true;
+  if (taskBranch) taskBranch.disabled = true;
   const restore = withBusy(taskForm.querySelector('button[type="submit"]'), "Adding…");
   try {
     const body = { title };
     if (description) body.description = description;
+    if (priority) body.priority = priority;
+    if (branch) body.branch = branch;
     const data = await roomRequest("/tasks", { method: "POST", body });
     if (!state.active) return;
     if (data && data.task) state.tasks.set(data.task.id, data.task);
@@ -2098,6 +3333,8 @@ async function handleTaskSubmit(event) {
   } finally {
     taskTitle.disabled = false;
     taskDesc.disabled = false;
+    if (taskPriority) taskPriority.disabled = false;
+    if (taskBranch) taskBranch.disabled = false;
     restore();
     if (state.active) taskTitle.focus();
   }
@@ -2343,6 +3580,125 @@ async function copyToClipboard(text, button) {
   }
 }
 
+function syncFeedFilterUI() {
+  if (!feedFiltersEl) return;
+  for (const btn of feedFiltersEl.querySelectorAll("button[data-feed-filter]")) {
+    const active = btn.dataset.feedFilter === state.feedFilter;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+  if (feedSearchInput && feedSearchInput.value !== state.feedSearch) {
+    feedSearchInput.value = state.feedSearch;
+  }
+}
+
+function closeMentionAc() {
+  if (!mentionAc) return;
+  mentionAc.hidden = true;
+  mentionAc.replaceChildren();
+  state.mentionMatches = [];
+  state.mentionIndex = 0;
+  state.mentionRange = null;
+}
+
+function renderMentionAc() {
+  if (!mentionAc) return;
+  if (!state.mentionMatches.length) {
+    closeMentionAc();
+    return;
+  }
+  mentionAc.hidden = false;
+  const fragment = document.createDocumentFragment();
+  state.mentionMatches.forEach((member, index) => {
+    const item = el("li", `mention-ac-item${index === state.mentionIndex ? " is-active" : ""}`);
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", index === state.mentionIndex ? "true" : "false");
+    item.dataset.mentionIndex = String(index);
+    item.append(el("span", "mention-ac-name", `@${member.name || "member"}`));
+    const kind = member.kind === "agent" ? "agent" : "human";
+    item.append(el("span", `badge badge-${kind}`, kind));
+    if (member.client) item.append(el("span", "mention-ac-client", member.client));
+    fragment.append(item);
+  });
+  mentionAc.replaceChildren(fragment);
+}
+
+function updateMentionAc() {
+  if (!mentionAc || !state.active) return;
+  const caret = messageEl.selectionStart;
+  if (typeof caret !== "number" || messageEl.selectionEnd !== caret) {
+    closeMentionAc();
+    return;
+  }
+  const before = messageEl.value.slice(0, caret);
+  const match = /(^|\s)@([^\s@]{0,40})$/.exec(before);
+  if (!match) {
+    closeMentionAc();
+    return;
+  }
+  const atStart = match.index + match[1].length;
+  const query = match[2].toLowerCase();
+  const candidates = getSortedMembers()
+    .filter((m) => !isPendingMember(m) && (!state.me || m.id !== state.me.id))
+    .filter((m) => {
+      const name = String(m.name || "").toLowerCase();
+      return !query || name.includes(query);
+    })
+    .sort((a, b) => {
+      const aStarts = String(a.name || "").toLowerCase().startsWith(query) ? 0 : 1;
+      const bStarts = String(b.name || "").toLowerCase().startsWith(query) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+      return String(a.name || "").localeCompare(String(b.name || ""));
+    })
+    .slice(0, 8);
+
+  if (!candidates.length) {
+    closeMentionAc();
+    return;
+  }
+  state.mentionMatches = candidates;
+  state.mentionIndex = 0;
+  state.mentionRange = { start: atStart, end: caret };
+  renderMentionAc();
+}
+
+function applyMentionChoice(index) {
+  const member = state.mentionMatches[index];
+  const range = state.mentionRange;
+  if (!member || !range) {
+    closeMentionAc();
+    return;
+  }
+  mentionSelect.value = member.id;
+  const val = messageEl.value;
+  const before = val.slice(0, range.start);
+  const after = val.slice(range.end);
+  const next = `${before}${after}`;
+  messageEl.value = next;
+  const nextCaret = before.length;
+  try {
+    messageEl.setSelectionRange(nextCaret, nextCaret);
+  } catch {
+    // Ignore selection errors.
+  }
+  autosizeMessage();
+  closeMentionAc();
+  messageEl.focus();
+}
+
+function toggleShortcutsDialog() {
+  if (!shortcutsDialog) return;
+  if (shortcutsDialog.open) shortcutsDialog.close();
+  else shortcutsDialog.showModal();
+}
+
+function isEditableElement(target) {
+  if (!(target instanceof Element)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return Boolean(target.isContentEditable);
+}
+
 function bindEvents() {
   createForm.addEventListener("submit", handleCreate);
   joinForm.addEventListener("submit", handleJoin);
@@ -2350,6 +3706,44 @@ function bindEvents() {
   taskForm.addEventListener("submit", handleTaskSubmit);
   repoForm.addEventListener("submit", handleRepoSubmit);
   statusForm.addEventListener("submit", handleStatusSubmit);
+  if (roomNameForm) roomNameForm.addEventListener("submit", handleRoomNameSubmit);
+  if (decisionForm) decisionForm.addEventListener("submit", handleDecisionSubmit);
+
+  if (recentRoomsList) {
+    recentRoomsList.addEventListener("click", (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const forgetBtn = target.closest("button[data-recent-forget]");
+      if (forgetBtn) {
+        removeRecentRoom(forgetBtn.dataset.recentForget);
+        return;
+      }
+      const enterBtn = target.closest("button[data-recent-enter]");
+      if (!enterBtn) return;
+      const code = normalizeCode(enterBtn.dataset.recentEnter);
+      if (!code) return;
+      const token = readStore(tokenKey(code));
+      const claim = readStore(claimKey(code));
+      const name = readStore(nameKey(code)) || readStore("parley.name");
+      joinCode.value = code;
+      if (name && !joinName.value) joinName.value = name;
+      if (claim && !token) {
+        setRoomUrl(code);
+        void restoreClaim(code, claim, name || "Host");
+      } else if (token && name) {
+        setRoomUrl(code);
+        void restoreSession(code, token, name);
+      } else {
+        setLandingNotice(`Enter your name to join ${code}.`);
+        if (joinName.value) joinForm.querySelector('button[type="submit"]').focus();
+        else joinName.focus();
+      }
+    });
+  }
+
+  if (roomNameEdit) roomNameEdit.addEventListener("click", () => setRoomNameEditing(true));
+  if (roomNameCancel) roomNameCancel.addEventListener("click", () => setRoomNameEditing(false));
+  if (roomNameInput) roomNameInput.addEventListener("input", () => setFormError(roomNameError, ""));
 
   repoEdit.addEventListener("click", () => setRepoEditing(true));
   repoCancel.addEventListener("click", () => setRepoEditing(false));
@@ -2374,17 +3768,177 @@ function bindEvents() {
     input.addEventListener("input", () => setFormError(joinError, ""));
   }
 
-  messageEl.addEventListener("input", autosizeMessage);
+  messageEl.addEventListener("input", () => {
+    autosizeMessage();
+    updateMentionAc();
+  });
+  messageEl.addEventListener("click", updateMentionAc);
+  messageEl.addEventListener("blur", () => {
+    closeMentionAc();
+  });
   messageEl.addEventListener("keydown", (event) => {
+    if (mentionAc && !mentionAc.hidden && state.mentionMatches.length) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        state.mentionIndex = (state.mentionIndex + 1) % state.mentionMatches.length;
+        renderMentionAc();
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        state.mentionIndex =
+          (state.mentionIndex - 1 + state.mentionMatches.length) % state.mentionMatches.length;
+        renderMentionAc();
+        return;
+      }
+      if ((event.key === "Enter" || event.key === "Tab")
+        && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        applyMentionChoice(state.mentionIndex);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeMentionAc();
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       composer.requestSubmit();
     }
   });
 
+  if (mentionAc) {
+    mentionAc.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const item = target.closest("li[data-mention-index]");
+      if (!item) return;
+      applyMentionChoice(Number(item.dataset.mentionIndex));
+    });
+  }
+
+  if (feedFiltersEl) {
+    feedFiltersEl.addEventListener("click", (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const btn = target.closest("button[data-feed-filter]");
+      if (!btn) return;
+      state.feedFilter = btn.dataset.feedFilter || "all";
+      syncFeedFilterUI();
+      renderFeedFromLog();
+    });
+  }
+  if (feedSearchInput) {
+    feedSearchInput.addEventListener("input", () => {
+      state.feedSearch = feedSearchInput.value;
+      renderFeedFromLog();
+    });
+  }
+  if (exportMdButton) {
+    exportMdButton.addEventListener("click", exportRoomMarkdown);
+  }
+  if (alertsToggleButton) {
+    alertsToggleButton.addEventListener("click", () => {
+      state.alertsEnabled = !state.alertsEnabled;
+      alertsToggleButton.classList.toggle("is-active", state.alertsEnabled);
+      alertsToggleButton.setAttribute("aria-pressed", state.alertsEnabled ? "true" : "false");
+      if (state.alertsEnabled) {
+        if ("Notification" in window && Notification.permission === "default") {
+          void Notification.requestPermission().catch(() => {});
+        }
+        playAlertChime();
+        showToast("Mention & decision alerts enabled");
+      } else {
+        showToast("Alerts muted");
+      }
+    });
+  }
+
+  feedEl.addEventListener("scroll", () => {
+    const nearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 40;
+    if (nearBottom && state.belowCount > 0) {
+      state.belowCount = 0;
+      updateJumpLatest();
+    }
+  });
+  feedEl.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const copyBtn = target.closest("button.md-code-copy");
+    if (copyBtn) {
+      const wrap = copyBtn.closest(".md-code-wrap");
+      const code = wrap && wrap.querySelector("pre code");
+      if (code) void copyToClipboard(code.textContent || "", copyBtn);
+      return;
+    }
+    const taskRef = target.closest("button[data-jump-task]");
+    if (taskRef) {
+      jumpToTask(taskRef.dataset.jumpTask);
+    }
+  });
+  if (jumpLatestButton) {
+    jumpLatestButton.addEventListener("click", scrollFeedToLatest);
+  }
+
+  if (decisionsBar) {
+    decisionsBar.addEventListener("input", (event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLInputElement) || target.dataset.decisionNoteInput === undefined) return;
+      state.decisionNoteDrafts.set(target.dataset.decisionNoteInput, target.value);
+    });
+    decisionsBar.addEventListener("click", (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const btn = target.closest("button[data-decision-id][data-decision-choice]");
+      if (!btn) return;
+      void resolveDecision(btn.dataset.decisionId, btn.dataset.decisionChoice, btn);
+    });
+  }
+
+  if (askDecisionButton) askDecisionButton.addEventListener("click", openDecisionDialog);
+  if (decisionClose) decisionClose.addEventListener("click", closeDecisionDialog);
+  if (decisionCancel) decisionCancel.addEventListener("click", closeDecisionDialog);
+  if (decisionDialog) {
+    decisionDialog.addEventListener("click", (event) => {
+      if (event.target === decisionDialog) decisionDialog.close();
+    });
+    decisionDialog.addEventListener("close", () => {
+      if (decisionDialog.open) return;
+      setFormError(decisionError, "");
+      if (state.inRoom && !roomView.hidden && askDecisionButton) askDecisionButton.focus();
+    });
+  }
+
+  if (boardFiltersEl) {
+    boardFiltersEl.addEventListener("click", (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const btn = target.closest("button[data-board-filter]");
+      if (!btn) return;
+      state.boardFilter = btn.dataset.boardFilter || "all";
+      syncBoardFilterUI();
+      renderTasks();
+    });
+  }
+  if (boardSearchInput) {
+    boardSearchInput.addEventListener("input", () => {
+      state.boardSearch = boardSearchInput.value;
+      renderTasks();
+    });
+  }
+
   taskGroups.addEventListener("click", (event) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
+
+    const branchBtn = target.closest("button[data-copy-branch]");
+    if (branchBtn) {
+      void copyToClipboard(branchBtn.dataset.copyBranch || "", branchBtn);
+      return;
+    }
 
     const noteToggle = target.closest("button[data-note-toggle]");
     if (noteToggle) {
@@ -2459,6 +4013,11 @@ function bindEvents() {
   copyCodexHooksButton.addEventListener("click", () => {
     void copyToClipboard(snippetCodexHooks.textContent, copyCodexHooksButton);
   });
+  if (copyCursorButton) {
+    copyCursorButton.addEventListener("click", () => {
+      void copyToClipboard(snippetCursor.textContent, copyCursorButton);
+    });
+  }
   copyAgentUrlButton.addEventListener("click", () => {
     void copyToClipboard(snippetAgentUrl.textContent, copyAgentUrlButton);
   });
@@ -2471,6 +4030,15 @@ function bindEvents() {
   copyTellButton.addEventListener("click", () => {
     void copyToClipboard(AGENT_INSTRUCTION, copyTellButton);
   });
+  if (activeInvitesList) {
+    activeInvitesList.addEventListener("click", (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const btn = target.closest("button[data-revoke-invite]");
+      if (!btn) return;
+      void revokeInvite(btn.dataset.revokeInvite, btn);
+    });
+  }
 
   seatForm.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -2512,6 +4080,59 @@ function bindEvents() {
     setFormError(seatError, "");
     seatHint.textContent = "";
     if (state.inRoom && !roomView.hidden) connectButton.focus();
+  });
+
+  if (shortcutsButton) shortcutsButton.addEventListener("click", toggleShortcutsDialog);
+  if (shortcutsClose) shortcutsClose.addEventListener("click", closeShortcutsDialog);
+  if (shortcutsDialog) {
+    shortcutsDialog.addEventListener("click", (event) => {
+      if (event.target === shortcutsDialog) shortcutsDialog.close();
+    });
+    shortcutsDialog.addEventListener("close", () => {
+      if (shortcutsDialog.open) return;
+      if (state.inRoom && !roomView.hidden && shortcutsButton) shortcutsButton.focus();
+    });
+  }
+
+  document.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      if (!state.inRoom) return;
+      event.preventDefault();
+      toggleShortcutsDialog();
+      return;
+    }
+    const editable = isEditableElement(event.target);
+    if (!editable && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (event.key === "?" && state.inRoom) {
+        event.preventDefault();
+        toggleShortcutsDialog();
+        return;
+      }
+      if (
+        event.key === "/"
+        && state.inRoom
+        && !roomView.hidden
+        && !connectDialog.open
+        && !(decisionDialog && decisionDialog.open)
+        && !(shortcutsDialog && shortcutsDialog.open)
+      ) {
+        event.preventDefault();
+        messageEl.focus();
+        return;
+      }
+    }
+    if (event.key === "Escape") {
+      if (mentionAc && !mentionAc.hidden) {
+        closeMentionAc();
+      } else if (roomNameForm && !roomNameForm.hidden) {
+        setRoomNameEditing(false);
+      } else if (!repoForm.hidden) {
+        setRepoEditing(false);
+      } else if (state.notingTaskId !== null) {
+        closeTaskNote(state.notingTaskId);
+      }
+    }
   });
 
   roomHome.addEventListener("click", () => {

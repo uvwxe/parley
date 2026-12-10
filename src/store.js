@@ -22,7 +22,15 @@ const LIMITS = {
   pending: 10,
   invites: 20,
   repo: 300,
+  filePath: 200,
+  filesPerMember: 20,
+  question: 500,
+  option: 80,
+  context: 2000,
+  branch: 120,
 };
+
+const PRIORITIES = new Set(['low', 'normal', 'high', 'urgent']);
 
 const INVITE_TTL_MS = 24 * 60 * 60 * 1000;
 const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
@@ -57,9 +65,19 @@ export function publicMember(member) {
     state: member.state,
     verified: member.verified !== false,
     status: member.status,
+    files: Array.isArray(member.files) ? [...member.files] : [],
     joinedAt: member.joinedAt,
     lastSeen: member.lastSeen,
     online: Date.now() - Date.parse(member.lastSeen) < ONLINE_MS,
+  };
+}
+
+export function publicInvite(invite) {
+  return {
+    name: invite.name,
+    client: invite.client ?? '',
+    expiresAt: invite.expiresAt,
+    createdBy: invite.createdBy ?? null,
   };
 }
 
@@ -123,6 +141,47 @@ function validateName(name) {
 // Task events carry only the latest note, so a long note history is not re-sent with every change.
 const eventTask = (task) => ({ ...task, notes: task.notes.slice(-1) });
 
+const boardBytes = (tasks, decisions) => byteLength(JSON.stringify({ tasks, decisions }));
+
+function cleanFilePath(raw) {
+  if (typeof raw !== 'string') throw new ApiError(400, 'invalid_file_path');
+  const p = raw
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/^(?:\.\/)+/, '');
+  if (!p || INVALID_NAME.test(p) || p.length > LIMITS.filePath) {
+    throw new ApiError(400, 'invalid_file_path');
+  }
+  return redact(p);
+}
+
+function cleanFilesList(rawFiles) {
+  if (rawFiles === undefined || rawFiles === null) return [];
+  if (!Array.isArray(rawFiles)) throw new ApiError(400, 'invalid_files');
+  const seen = new Set();
+  const out = [];
+  for (const item of rawFiles) {
+    const cleaned = cleanFilePath(item);
+    if (seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  if (out.length > LIMITS.filesPerMember) throw new ApiError(400, 'too_many_files');
+  return out;
+}
+
+function cleanBranch(value) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string') throw new ApiError(400, 'invalid_branch');
+  const branch = value.trim();
+  if (!branch) return '';
+  if (branch.length > LIMITS.branch || /[\s\p{Cc}\p{Cf}\u2028\u2029]/u.test(branch)) {
+    throw new ApiError(400, 'invalid_branch');
+  }
+  return redact(branch);
+}
+
 export function validateRepo(value) {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'string') throw new ApiError(400, 'invalid_repo');
@@ -181,8 +240,24 @@ function normalizeRoom(raw) {
         )
         .map((member) => {
           const { token, ...rest } = member;
+          let files = [];
+          if (Array.isArray(member.files)) {
+            const seen = new Set();
+            for (const item of member.files) {
+              if (typeof item !== 'string') continue;
+              try {
+                const cleaned = cleanFilePath(item);
+                if (!seen.has(cleaned)) {
+                  seen.add(cleaned);
+                  files.push(cleaned);
+                }
+              } catch {}
+              if (files.length >= LIMITS.filesPerMember) break;
+            }
+          }
           return {
             ...rest,
+            files,
             tokenHash: typeof token === 'string' ? hashToken(token) : member.tokenHash,
             state: member.state === 'pending' ? 'pending' : 'admitted',
             role:
@@ -207,6 +282,7 @@ function normalizeRoom(raw) {
       )
     : [];
   const tasks = Array.isArray(raw.tasks) ? raw.tasks : [];
+  const decisions = Array.isArray(raw.decisions) ? raw.decisions : [];
   const events = Array.isArray(raw.events) ? raw.events.slice(-MAX_EVENTS) : [];
   let repo = null;
   try {
@@ -237,6 +313,7 @@ function normalizeRoom(raw) {
     members,
     invites,
     tasks,
+    decisions,
     events,
     seq: Number.isFinite(raw.seq) ? raw.seq : 0,
   };
@@ -255,6 +332,16 @@ function normalizeRoom(raw) {
     Number.isFinite(raw.nextTaskId) ? raw.nextTaskId : 1,
     maxTaskId + 1,
     maxEventTaskId + 1,
+  );
+  const maxDecisionId = decisions.reduce((max, item) => Math.max(max, Number(item?.id) || 0), 0);
+  const maxEventDecisionId = events.reduce(
+    (max, event) => Math.max(max, Number(event?.decision?.id) || 0),
+    0,
+  );
+  room.nextDecisionId = Math.max(
+    Number.isFinite(raw.nextDecisionId) ? raw.nextDecisionId : 1,
+    maxDecisionId + 1,
+    maxEventDecisionId + 1,
   );
   return room;
 }
@@ -279,6 +366,7 @@ export class Store {
       maxRooms: DEFAULT_MAX_ROOMS,
       roomTtlMs: DEFAULT_ROOM_TTL_MS,
       maxTasks: 200,
+      maxDecisions: 50,
       maxNotes: 50,
       maxRoomEventBytes: 1024 * 1024,
       maxRoomTaskBytes: 1024 * 1024,
@@ -429,7 +517,7 @@ export class Store {
           let largest = -1;
           for (let i = 0; i < rooms.length; i += 1) {
             const room = rooms[i];
-            if (!room.events.length && !room.tasks.length) continue;
+            if (!room.events.length && !room.tasks.length && !room.decisions.length) continue;
             if (largest < 0 || sizes[i] > sizes[largest]) largest = i;
           }
           if (largest < 0) break;
@@ -438,8 +526,10 @@ export class Store {
             room.events.splice(0, room.events.length - Math.floor(room.events.length / 2));
             // The running byte count no longer matches: recompute lazily on the next emit.
             this.eventBytes.delete(room);
-          } else {
+          } else if (room.tasks.length) {
             this.trimTasks(room);
+          } else {
+            this.trimDecisions(room);
           }
           serialized[largest] = JSON.stringify(room);
           const next = byteLength(serialized[largest]);
@@ -497,6 +587,23 @@ export class Store {
       remove.add(task);
     }
     if (remove.size) room.tasks = room.tasks.filter((task) => !remove.has(task));
+  }
+
+  // Drop the oldest half (at least one) of a room's decisions, preferring resolved ones.
+  trimDecisions(room) {
+    const drop = Math.max(1, Math.floor(room.decisions.length / 2));
+    const resolved = room.decisions.filter((decision) => decision.status === 'resolved');
+    const open = room.decisions.filter((decision) => decision.status !== 'resolved');
+    const remove = new Set();
+    for (const decision of resolved) {
+      if (remove.size >= drop) break;
+      remove.add(decision);
+    }
+    for (const decision of open) {
+      if (remove.size >= drop) break;
+      remove.add(decision);
+    }
+    if (remove.size) room.decisions = room.decisions.filter((decision) => !remove.has(decision));
   }
 
   flush() {
@@ -563,6 +670,8 @@ export class Store {
       invites: [],
       tasks: [],
       nextTaskId: 1,
+      decisions: [],
+      nextDecisionId: 1,
       events: [],
       seq: 0,
     };
@@ -676,6 +785,7 @@ export class Store {
       joinedAt: timestamp,
       lastSeen: timestamp,
       status: '',
+      files: [],
       hookSeq: room.seq,
     };
     if (!admitted && sourceTag) member.knockSource = sourceTag;
@@ -777,7 +887,9 @@ export class Store {
 
   getRoom(code, token) {
     const { room, member } = this.auth(code, token);
-    return {
+    pruneInvites(room);
+    const admin = isAdmin(member);
+    const response = {
       room: {
         code: room.code,
         name: room.name,
@@ -787,21 +899,240 @@ export class Store {
       },
       members: this.visibleMembers(room, member),
       tasks: room.tasks,
+      decisions: room.decisions,
       lastSeq: room.seq,
-      admin: isAdmin(member),
+      admin,
     };
+    if (admin) response.invites = room.invites.map(publicInvite);
+    return response;
   }
 
-  setRepo(code, token, { repo } = {}) {
+  updateSettings(code, token, body = {}) {
     const { room, member } = this.requireOwner(code, token);
-    room.repo = validateRepo(repo);
-    this.emit(room, 'settings', member.id, { repo: room.repo });
+    const input = body && typeof body === 'object' ? body : {};
+    let hasName = false;
+    let nextName = room.name;
+    if ('name' in input && input.name !== undefined) {
+      const trimmed = typeof input.name === 'string' ? input.name.trim() : '';
+      if (!trimmed) throw new ApiError(400, 'invalid_name');
+      if (trimmed.length > LIMITS.roomName) throw new ApiError(400, 'name_too_long');
+      if (INVALID_NAME.test(trimmed)) throw new ApiError(400, 'invalid_name');
+      hasName = true;
+      nextName = redact(trimmed);
+    }
+    const hasRepo = 'repo' in input || !('name' in input);
+    const nextRepo = hasRepo ? validateRepo(input.repo) : room.repo;
+
+    const changed = {};
+    if (hasName) {
+      room.name = nextName;
+      changed.name = nextName;
+    }
+    if (hasRepo) {
+      room.repo = nextRepo;
+      changed.repo = nextRepo;
+    }
+    this.emit(room, 'settings', member.id, changed);
     return {
       code: room.code,
       name: room.name,
       createdAt: room.createdAt,
       repo: room.repo,
     };
+  }
+
+  setRepo(code, token, body) {
+    return this.updateSettings(code, token, body);
+  }
+
+  revokeInvite(code, token, name) {
+    const { room, member } = this.requireAdmin(code, token);
+    pruneInvites(room);
+    const targetName = String(name ?? '').trim().toLowerCase();
+    const idx = room.invites.findIndex((invite) => invite.name.toLowerCase() === targetName);
+    if (idx < 0) throw new ApiError(404, 'invite_not_found');
+    const [removed] = room.invites.splice(idx, 1);
+    this.backupDue = true;
+    this.emit(room, 'settings', member.id, { inviteRevoked: removed.name, adminOnly: true });
+    return { revoked: true, name: removed.name };
+  }
+
+  setFiles(code, token, { action = 'claim', paths = [] } = {}) {
+    const { room, member } = this.auth(code, token);
+    if (!['claim', 'release', 'set', 'clear'].includes(action)) {
+      throw new ApiError(400, 'invalid_action');
+    }
+    let cleaned = [];
+    if (action !== 'clear') {
+      if (!Array.isArray(paths)) throw new ApiError(400, 'invalid_files');
+      const seen = new Set();
+      for (const raw of paths) {
+        const p = cleanFilePath(raw);
+        if (!seen.has(p)) {
+          seen.add(p);
+          cleaned.push(p);
+        }
+      }
+    }
+    const current = Array.isArray(member.files) ? member.files : [];
+    let next;
+    if (action === 'clear') {
+      next = [];
+    } else if (action === 'set') {
+      next = cleaned;
+    } else if (action === 'claim') {
+      const seen = new Set(current);
+      next = [...current];
+      for (const p of cleaned) {
+        if (!seen.has(p)) {
+          seen.add(p);
+          next.push(p);
+        }
+      }
+    } else {
+      const cleanedSet = new Set(cleaned);
+      next = current.filter((p) => !cleanedSet.has(p));
+    }
+    if (next.length > LIMITS.filesPerMember) throw new ApiError(400, 'too_many_files');
+    member.files = next;
+
+    const conflicts = [];
+    for (const p of member.files) {
+      const matches = room.members.filter(
+        (candidate) =>
+          candidate.id !== member.id &&
+          candidate.state === 'admitted' &&
+          Array.isArray(candidate.files) &&
+          candidate.files.includes(p),
+      );
+      if (matches.length) {
+        conflicts.push({
+          path: p,
+          holders: matches.map((m) => ({ id: m.id, name: m.name })),
+        });
+      }
+    }
+    this.emit(room, 'files', member.id, {
+      action,
+      paths: [...member.files],
+      conflicts: conflicts.map((c) => ({ path: c.path, holders: c.holders.map((h) => h.id) })),
+    });
+    return { member: publicMember(member), files: [...member.files], conflicts };
+  }
+
+  createDecision(code, token, { question, options, context = '' } = {}) {
+    const { room, member } = this.auth(code, token);
+    if (this.isOverBudget()) throw new ApiError(503, 'capacity');
+    if (typeof question !== 'string') throw new ApiError(400, 'invalid_question');
+    const collapsedQuestion = question.replace(/[\r\n\u2028\u2029\u0085\v\f]+/g, ' ').trim();
+    if (!collapsedQuestion) throw new ApiError(400, 'invalid_question');
+    if (collapsedQuestion.length > LIMITS.question) {
+      throw new ApiError(400, 'question_too_long');
+    }
+    const cleanQuestion = redact(collapsedQuestion);
+
+    if (context === null || context === undefined) context = '';
+    if (typeof context !== 'string') throw new ApiError(400, 'invalid_context');
+    if (context.length > LIMITS.context) throw new ApiError(400, 'context_too_long');
+    const cleanContext = redact(context);
+
+    const rawOptions = options === undefined || options === null ? ['Approve', 'Reject'] : options;
+    if (!Array.isArray(rawOptions) || rawOptions.length < 2 || rawOptions.length > 5) {
+      throw new ApiError(400, 'invalid_options');
+    }
+    const cleanOptions = [];
+    const seenOptions = new Set();
+    for (const rawOpt of rawOptions) {
+      if (typeof rawOpt !== 'string') throw new ApiError(400, 'invalid_options');
+      const collapsed = rawOpt
+        .replace(/[\r\n\u2028\u2029\u0085\v\f]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!collapsed || collapsed.length > LIMITS.option) {
+        throw new ApiError(400, 'invalid_options');
+      }
+      const cleanOpt = redact(collapsed);
+      const lowerOpt = cleanOpt.toLowerCase();
+      if (seenOptions.has(lowerOpt)) throw new ApiError(400, 'invalid_options');
+      seenOptions.add(lowerOpt);
+      cleanOptions.push(cleanOpt);
+    }
+
+    const retireIndex =
+      room.decisions.length >= this.limits.maxDecisions
+        ? room.decisions.findIndex((item) => item.status === 'resolved')
+        : -1;
+    if (room.decisions.length >= this.limits.maxDecisions && retireIndex < 0) {
+      throw new ApiError(409, 'too_many_decisions');
+    }
+
+    const id = Math.max(
+      Number.isFinite(room.nextDecisionId) ? room.nextDecisionId : 1,
+      room.decisions.reduce((m, d) => Math.max(m, Number(d.id) || 0), 0) + 1,
+    );
+    const decision = {
+      id,
+      question: cleanQuestion,
+      context: cleanContext,
+      options: cleanOptions,
+      status: 'open',
+      choice: null,
+      note: '',
+      createdBy: member.id,
+      createdAt: now(),
+      resolvedBy: null,
+      resolvedAt: null,
+    };
+    const candidateDecisions =
+      retireIndex >= 0 ? room.decisions.filter((_, idx) => idx !== retireIndex) : room.decisions;
+    if (boardBytes(room.tasks, [...candidateDecisions, decision]) > this.limits.maxRoomTaskBytes) {
+      throw new ApiError(409, 'board_too_large');
+    }
+    if (retireIndex >= 0) room.decisions.splice(retireIndex, 1);
+    room.decisions.push(decision);
+    room.nextDecisionId = id + 1;
+    this.emit(room, 'decision', member.id, { decision, action: 'opened' });
+    return decision;
+  }
+
+  resolveDecision(code, token, id, { choice, note = '' } = {}) {
+    const { room, member } = this.requireAdmin(code, token);
+    const decision = room.decisions.find((d) => String(d.id) === String(id));
+    if (!decision) throw new ApiError(404, 'decision_not_found');
+    if (decision.status !== 'open') throw new ApiError(409, 'already_resolved');
+    if (typeof choice !== 'string' || !decision.options.includes(choice)) {
+      throw new ApiError(400, 'invalid_choice');
+    }
+    if (note === null || note === undefined) note = '';
+    if (typeof note !== 'string') throw new ApiError(400, 'invalid_note');
+    if (note.length > LIMITS.note) throw new ApiError(400, 'note_too_long');
+    const cleanNote = redact(note.trim());
+    if (cleanNote && this.isOverBudget()) throw new ApiError(503, 'capacity');
+
+    const resolvedTs = now();
+    const projectedDecisions = room.decisions.map((d) =>
+      d === decision
+        ? {
+            ...d,
+            status: 'resolved',
+            choice,
+            note: cleanNote,
+            resolvedBy: member.id,
+            resolvedAt: resolvedTs,
+          }
+        : d,
+    );
+    if (boardBytes(room.tasks, projectedDecisions) > this.limits.maxRoomTaskBytes) {
+      throw new ApiError(409, 'board_too_large');
+    }
+
+    decision.status = 'resolved';
+    decision.choice = choice;
+    decision.note = cleanNote;
+    decision.resolvedBy = member.id;
+    decision.resolvedAt = resolvedTs;
+    this.emit(room, 'decision', member.id, { decision, action: 'resolved' });
+    return decision;
   }
 
   emit(room, type, from, payload = {}) {
@@ -928,7 +1259,7 @@ export class Store {
     return publicMember(member);
   }
 
-  createTask(code, token, { title, description = '' } = {}) {
+  createTask(code, token, { title, description = '', priority = 'normal', branch = '', files = [] } = {}) {
     const { room, member } = this.auth(code, token);
     if (this.isOverBudget()) throw new ApiError(503, 'capacity');
     const taskTitle = typeof title === 'string' ? title.trim() : '';
@@ -941,6 +1272,11 @@ export class Store {
     if (description.length > LIMITS.description) {
       throw new ApiError(400, 'description_too_long');
     }
+    const taskPriority =
+      priority === undefined || priority === null || priority === '' ? 'normal' : priority;
+    if (!PRIORITIES.has(taskPriority)) throw new ApiError(400, 'invalid_priority');
+    const taskBranch = cleanBranch(branch);
+    const taskFiles = cleanFilesList(files);
 
     const retireIndex =
       room.tasks.length >= this.limits.maxTasks
@@ -958,6 +1294,9 @@ export class Store {
       id,
       title: redact(taskTitle),
       description: redact(description),
+      priority: taskPriority,
+      branch: taskBranch,
+      files: taskFiles,
       status: 'open',
       owner: null,
       notes: [],
@@ -969,7 +1308,7 @@ export class Store {
       retireIndex >= 0 ? room.tasks.filter((_, idx) => idx !== retireIndex) : room.tasks;
     // A control-char-heavy title/description costs up to 6 JSON bytes per char, so the
     // board is capped by its serialized size, not by task count alone.
-    if (byteLength(JSON.stringify([...candidateTasks, task])) > this.limits.maxRoomTaskBytes) {
+    if (boardBytes([...candidateTasks, task], room.decisions) > this.limits.maxRoomTaskBytes) {
       throw new ApiError(409, 'board_too_large');
     }
     if (retireIndex >= 0) room.tasks.splice(retireIndex, 1);
@@ -979,7 +1318,7 @@ export class Store {
     return task;
   }
 
-  taskAction(code, token, id, { action, note } = {}) {
+  taskAction(code, token, id, { action, note, priority, branch } = {}) {
     const { room, member } = this.auth(code, token);
     const task = room.tasks.find((item) => String(item.id) === String(id));
     if (!task) throw new ApiError(404, 'task_not_found');
@@ -996,8 +1335,62 @@ export class Store {
     if (action === 'note' && !noteText) throw new ApiError(400, 'note_required');
     if (noteText && this.isOverBudget()) throw new ApiError(503, 'capacity');
 
+    let nextPriority = task.priority;
+    if (priority !== undefined) {
+      if (!PRIORITIES.has(priority)) throw new ApiError(400, 'invalid_priority');
+      if (task.owner && task.owner !== member.id && !isAdmin(member)) {
+        throw new ApiError(403, 'not_owner');
+      }
+      nextPriority = priority;
+    }
+
+    let nextBranch = task.branch;
+    if (branch !== undefined) {
+      nextBranch = cleanBranch(branch);
+      if (task.owner && task.owner !== member.id && !isAdmin(member)) {
+        throw new ApiError(403, 'not_owner');
+      }
+    }
+
+    let nextStatus = task.status;
+    let nextOwner = task.owner;
+    let eventAction = 'updated';
+    if (action === 'claim') {
+      if (task.status !== 'open' && task.status !== 'blocked') {
+        throw new ApiError(409, 'already_claimed', { task });
+      }
+      nextStatus = 'claimed';
+      nextOwner = member.id;
+      eventAction = 'claimed';
+    } else if (action === 'release') {
+      if (task.status !== 'claimed' && task.status !== 'blocked') {
+        throw new ApiError(409, 'task_not_claimed');
+      }
+      if (task.owner !== member.id && !isAdmin(member)) throw new ApiError(403, 'not_owner');
+      nextStatus = 'open';
+      nextOwner = null;
+      eventAction = 'released';
+    } else if (action === 'done') {
+      if (task.owner && task.owner !== member.id) {
+        throw new ApiError(403, 'not_owner');
+      }
+      nextStatus = 'done';
+      eventAction = 'done';
+    } else if (action === 'block') {
+      if (task.owner && task.owner !== member.id) {
+        throw new ApiError(403, 'not_owner');
+      }
+      nextStatus = 'blocked';
+      eventAction = 'blocked';
+    } else if (action === 'reopen') {
+      if (task.status !== 'done') throw new ApiError(400, 'task_not_done');
+      nextStatus = 'open';
+      nextOwner = null;
+      eventAction = 'reopened';
+    }
+
     let noteEntry = null;
-    let nextNotes = null;
+    let nextNotes = task.notes;
     if (noteText) {
       noteEntry = { by: member.id, at: now(), text: redact(noteText) };
       // Apply the count and character caps before the byte check: a note that would
@@ -1010,51 +1403,28 @@ export class Store {
       while (nextNotes.length > 1 && noteChars > MAX_NOTE_CHARS) {
         noteChars -= nextNotes.shift().text.length;
       }
-      // The room's board is byte-capped: a note stuffed with control chars (6 JSON
+    }
+
+    if (noteEntry || priority !== undefined || branch !== undefined) {
+      // The room's board is byte-capped: a note or metadata stuffed with control chars (6 JSON
       // bytes each) must not be able to bloat it past the cap.
-      const projected = room.tasks.map((candidate) =>
-        candidate === task ? { ...candidate, notes: nextNotes } : candidate,
-      );
-      if (byteLength(JSON.stringify(projected)) > this.limits.maxRoomTaskBytes) {
+      const projectedTasks = room.tasks.map((candidate) => {
+        if (candidate !== task) return candidate;
+        const copy = { ...candidate, notes: nextNotes, status: nextStatus, owner: nextOwner };
+        if (priority !== undefined) copy.priority = nextPriority;
+        if (branch !== undefined) copy.branch = nextBranch;
+        return copy;
+      });
+      if (boardBytes(projectedTasks, room.decisions) > this.limits.maxRoomTaskBytes) {
         throw new ApiError(409, 'board_too_large');
       }
     }
 
-    let eventAction = 'updated';
-    if (action === 'claim') {
-      if (task.status !== 'open' && task.status !== 'blocked') {
-        throw new ApiError(409, 'already_claimed', { task });
-      }
-      task.status = 'claimed';
-      task.owner = member.id;
-      eventAction = 'claimed';
-    } else if (action === 'release') {
-      if (task.owner !== member.id) throw new ApiError(403, 'not_owner');
-      task.status = 'open';
-      task.owner = null;
-      eventAction = 'released';
-    } else if (action === 'done') {
-      if (task.owner && task.owner !== member.id) {
-        throw new ApiError(403, 'not_owner');
-      }
-      task.status = 'done';
-      eventAction = 'done';
-    } else if (action === 'block') {
-      if (task.owner && task.owner !== member.id) {
-        throw new ApiError(403, 'not_owner');
-      }
-      task.status = 'blocked';
-      eventAction = 'blocked';
-    } else if (action === 'reopen') {
-      if (task.status !== 'done') throw new ApiError(400, 'task_not_done');
-      task.status = 'open';
-      task.owner = null;
-      eventAction = 'reopened';
-    }
-
-    if (noteEntry) {
-      task.notes = nextNotes;
-    }
+    task.status = nextStatus;
+    task.owner = nextOwner;
+    if (priority !== undefined) task.priority = nextPriority;
+    if (branch !== undefined) task.branch = nextBranch;
+    if (noteEntry) task.notes = nextNotes;
     task.updatedAt = now();
     this.emit(room, 'task', member.id, {
       task: eventTask(task),
@@ -1121,6 +1491,7 @@ export class Store {
     // Removing or denying: the owner is protected, and only the owner may remove another admin.
     if (target.role === 'owner') throw new ApiError(403, 'owner_protected');
     if (target.role === 'admin' && actor.role !== 'owner') throw new ApiError(403, 'forbidden');
+    if (action === 'remove' && target.state === 'admitted') target.files = [];
     room.members.splice(room.members.indexOf(target), 1);
     this.backupDue = true;
     this.emit(room, 'leave', actor.id, {

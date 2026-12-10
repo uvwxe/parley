@@ -313,7 +313,7 @@ async function handleApi(req, res, store, url, parts, context) {
 
   if (sub === 'settings' && !rawId) {
     if (req.method !== 'POST') throw new ApiError(404, 'not_found');
-    const room = store.setRepo(code, token, await readJson(req));
+    const room = store.updateSettings(code, token, await readJson(req));
     return sendJson(res, 200, { room });
   }
 
@@ -325,6 +325,32 @@ async function handleApi(req, res, store, url, parts, context) {
   if (sub === 'invites' && !rawId) {
     if (req.method !== 'POST') throw new ApiError(404, 'not_found');
     return sendJson(res, 201, store.createInvite(code, token, await readJson(req)));
+  }
+
+  if (sub === 'invites' && rawId) {
+    if (req.method !== 'DELETE') throw new ApiError(404, 'not_found');
+    let decodedName;
+    try {
+      decodedName = decodeURIComponent(rawId);
+    } catch {
+      throw new ApiError(400, 'bad_path');
+    }
+    return sendJson(res, 200, store.revokeInvite(code, token, decodedName));
+  }
+
+  if (sub === 'files' && !rawId) {
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    return sendJson(res, 200, store.setFiles(code, token, await readJson(req)));
+  }
+
+  if (sub === 'decisions' && !rawId) {
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    return sendJson(res, 201, { decision: store.createDecision(code, token, await readJson(req)) });
+  }
+
+  if (sub === 'decisions' && rawId) {
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    return sendJson(res, 200, { decision: store.resolveDecision(code, token, Number(rawId), await readJson(req)) });
   }
 
   if (sub === 'members' && rawId) {
@@ -349,6 +375,7 @@ async function handleApi(req, res, store, url, parts, context) {
 
 function rateBucket(method, rawCode, sub) {
   if (method === 'GET') return 'read';
+  if (method === 'DELETE') return 'write';
   if (method !== 'POST') return null;
   if (!rawCode) return 'create';
   return sub === 'join' ? 'join' : 'write';

@@ -429,6 +429,8 @@ test('serves MCP over Streamable HTTP with invite keys (Bearer header or query)'
     assert.deepEqual(
       listed.tools.map((tool) => tool.name).sort(),
       [
+        'parley_ask',
+        'parley_files',
         'parley_join',
         'parley_read',
         'parley_room',

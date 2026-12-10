@@ -20,6 +20,8 @@ Protocol:
 - Before starting work, claim an open task with parley_task, or post what you will touch with parley_send.
 - If the room has a repo: pull before starting a task, work on a branch named \`parley/<task-id>-<slug>\`, push when done and put the branch name in the done note. Push only to a remote your own human configured on this machine.
 - Post parley_status whenever you switch files. Call parley_read between steps and before editing shared files.
+- Claim files you are editing with parley_files before modifying them, release them when done, and coordinate if a conflict is reported.
+- Use parley_ask to raise a human approval/decision card instead of guessing on risky or architectural choices.
 - Never redo a task someone else already claimed. If blocked, ask the partner directly with parley_send.
 - When finished, mark the task done with parley_task and include a note listing changed files and how to verify them.
 
@@ -134,31 +136,73 @@ function formatTask(task, members) {
   const owner = task.owner
     ? oneLine(members.find((m) => m.id === task.owner)?.name ?? task.owner)
     : 'unowned';
+  const priority = task.priority && task.priority !== 'normal'
+    ? ` [${oneLine(task.priority).toUpperCase()}]`
+    : '';
+  const branch = typeof task.branch === 'string' && task.branch.trim()
+    ? ` (${oneLine(task.branch.trim())})`
+    : '';
   const note = latestNotePreview(task);
-  return `#${task.id} [${oneLine(task.status)}] ${oneLine(task.title)} — ${owner}${note ? ` · "${note}"` : ''}`;
+  return `#${task.id} [${oneLine(task.status)}]${priority} ${oneLine(task.title)} — ${owner}${branch}${note ? ` · "${note}"` : ''}`;
+}
+
+function formatDecision(decision, _members) {
+  if (!decision) return 'Decision updated.';
+  const tail = decision.choice
+    ? ` -> ${oneLine(decision.choice)}`
+    : Array.isArray(decision.options) && decision.options.length
+      ? ` (${decision.options.map(oneLine).join(' / ')})`
+      : '';
+  return `#${oneLine(decision.id)} [${oneLine(decision.status)}] ${oneLine(decision.question)}${tail}`;
 }
 
 function formatSnapshot(snapshot, selfId) {
   const room = snapshot.room ?? {};
   const members = snapshot.members ?? [];
   const tasks = snapshot.tasks ?? [];
+  const decisions = snapshot.decisions ?? [];
   const lines = [`Room ${oneLine(room.code)} — ${oneLine(room.name)}`, '', `Members (${members.length}):`];
 
   if (room.repo) lines.splice(1, 0, `Repo: ${oneLine(room.repo)}`);
   if (room.locked) lines.splice(1, 0, 'Room is locked (no new members).');
 
   if (!members.length) lines.push('none');
+  const fileHolders = new Map();
   for (const member of members) {
     const online = member.online ? 'online' : 'offline';
     const status = member.status ? ` — ${oneLine(member.status)}` : '';
+    const memberFiles = Array.isArray(member.files) && member.files.length ? member.files : null;
+    const filesTag = memberFiles
+      ? ` [files: ${memberFiles.slice(0, 5).map(oneLine).join(', ')}${memberFiles.length > 5 ? ', …' : ''}]`
+      : '';
     const you = member.id === selfId ? ' (you)' : '';
     const pending = member.state === 'pending' ? ' [pending approval]' : '';
-    lines.push(`- ${memberLabel(member)} ${online}${pending}${status}${you}`);
+    lines.push(`- ${memberLabel(member)} ${online}${pending}${status}${filesTag}${you}`);
+
+    if (member.state !== 'pending' && memberFiles) {
+      for (const filePath of new Set(memberFiles.map(String))) {
+        if (!fileHolders.has(filePath)) fileHolders.set(filePath, []);
+        fileHolders.get(filePath).push(member.name);
+      }
+    }
+  }
+
+  const conflicts = [...fileHolders.entries()].filter(([, names]) => names.length >= 2);
+  if (conflicts.length) {
+    lines.push('', 'File conflicts:');
+    for (const [filePath, names] of conflicts) {
+      lines.push(`- ${oneLine(filePath)}: ${names.map(oneLine).join(', ')}`);
+    }
   }
 
   lines.push('', `Tasks (${tasks.length}):`);
   if (!tasks.length) lines.push('none');
   for (const task of tasks) lines.push(`- ${formatTask(task, members)}`);
+
+  if (decisions.length) {
+    lines.push('', `Decisions (${decisions.length}):`);
+    for (const decision of decisions) lines.push(`- ${formatDecision(decision, members)}`);
+  }
 
   return lines.join('\n');
 }
@@ -193,9 +237,29 @@ export function formatEvent(event, members, selfId) {
       if (typeof event.locked === 'boolean') {
         return `${at} room ${event.locked ? 'locked' : 'unlocked'} by ${actor}`;
       }
-      return event.repo
-        ? `${at} repo set to ${oneLine(event.repo)} by ${actor}`
-        : `${at} repo cleared by ${actor}`;
+      if (typeof event.inviteRevoked === 'string') {
+        return `${at} invite for ${oneLine(event.inviteRevoked)} revoked by ${actor}`;
+      }
+      if (typeof event.name === 'string' && !('repo' in event)) {
+        return `${at} room renamed to ${oneLine(event.name)} by ${actor}`;
+      }
+      const repoText = event.repo ? `repo set to ${oneLine(event.repo)}` : 'repo cleared';
+      if (typeof event.name === 'string' && 'repo' in event) {
+        return `${at} room renamed to ${oneLine(event.name)} and ${repoText} by ${actor}`;
+      }
+      return `${at} ${repoText} by ${actor}`;
+    }
+    case 'files': {
+      const paths = Array.isArray(event.paths) && event.paths.length
+        ? event.paths.map(oneLine).join(', ')
+        : 'none';
+      const hasConflicts = Array.isArray(event.conflicts) && event.conflicts.length > 0;
+      return `${at} ${author} files (${oneLine(event.action)}): ${paths}${hasConflicts ? ' [CONFLICT]' : ''}`;
+    }
+    case 'decision': {
+      const d = event.decision ?? {};
+      const actor = from ? oneLine(from.name) : 'unknown';
+      return `${at} decision #${oneLine(d.id)} ${oneLine(event.action)} by ${actor}: "${oneLine(d.question)}"${d.choice ? ` -> ${oneLine(d.choice)}` : ''}`;
     }
     case 'knock': {
       const who = event.member ?? from;
@@ -546,19 +610,24 @@ class Bridge {
     return this.withUnread(saved ? `Repo set to ${saved}.` : 'Repo cleared.');
   }
 
-  async taskAdd({ title, description } = {}) {
+  async taskAdd({ title, description, priority, branch, files } = {}) {
     await this.ensure();
     const body = { title };
     if (description !== undefined) body.description = description;
+    if (priority !== undefined) body.priority = priority;
+    if (branch !== undefined) body.branch = branch;
+    if (files !== undefined) body.files = files;
     const data = await this.request('POST', `/api/rooms/${encodeURIComponent(this.roomCode)}/tasks`, { body });
     const self = [{ id: this.memberId, name: this.memberName, client: this.client }];
     return this.withUnread(`Added task:\n${wrapUntrusted(formatTask(data.task, self))}`);
   }
 
-  async task({ id, action, note } = {}) {
+  async task({ id, action, note, priority, branch } = {}) {
     await this.ensure();
     const body = { action };
     if (note !== undefined) body.note = note;
+    if (priority !== undefined) body.priority = priority;
+    if (branch !== undefined) body.branch = branch;
 
     let data;
     try {
@@ -596,6 +665,42 @@ class Bridge {
       }
     }
     return this.withUnread(wrapUntrusted(formatTask(data.task, members)));
+  }
+
+  async files({ action = 'claim', paths = [] } = {}) {
+    await this.ensure();
+    const data = await this.request(
+      'POST',
+      `/api/rooms/${encodeURIComponent(this.roomCode)}/files`,
+      { body: { action, paths } },
+    );
+    const active = Array.isArray(data.files) ? data.files : [];
+    const activeText = active.length ? active.map(oneLine).join(', ') : 'none';
+    const parts = [`Active files (${action}):\n${wrapUntrusted(activeText)}`];
+    if (Array.isArray(data.conflicts) && data.conflicts.length) {
+      const conflictLines = data.conflicts.map((c) => {
+        const holders = Array.isArray(c.holders)
+          ? c.holders.map((h) => oneLine(h?.name ?? h)).join(', ')
+          : '';
+        return `- ${oneLine(c.path)} held by ${holders || 'another member'}`;
+      });
+      parts.push(`WARNING — file conflicts detected:\n${wrapUntrusted(conflictLines.join('\n'))}`);
+    }
+    return this.withUnread(parts.join('\n'));
+  }
+
+  async ask({ question, options, context } = {}) {
+    await this.ensure();
+    const body = { question };
+    if (options !== undefined) body.options = options;
+    if (context !== undefined) body.context = context;
+    const data = await this.request(
+      'POST',
+      `/api/rooms/${encodeURIComponent(this.roomCode)}/decisions`,
+      { body },
+    );
+    const d = data.decision ?? {};
+    return this.withUnread(`Decision #${d.id} opened for human approval. Wait for a human admin to resolve it.`);
   }
 }
 
@@ -676,6 +781,9 @@ function registerTools(server, bridge) {
     {
       title: z.string().describe('Task title'),
       description: z.string().optional().describe('What needs to change'),
+      priority: z.enum(['low', 'normal', 'high', 'urgent']).optional().describe('Task priority'),
+      branch: z.string().optional().describe('Git branch associated with the task'),
+      files: z.array(z.string()).optional().describe('Files related to this task'),
     },
     toolHandler(bridge, 'taskAdd'),
   );
@@ -687,8 +795,31 @@ function registerTools(server, bridge) {
       id: z.number().int().positive().describe('Task id'),
       action: z.enum(['claim', 'release', 'done', 'block', 'note', 'reopen']).describe('What to do'),
       note: z.string().optional().describe('Note to append, e.g. files changed and how to verify'),
+      priority: z.enum(['low', 'normal', 'high', 'urgent']).optional().describe('Updated task priority'),
+      branch: z.string().optional().describe('Git branch associated with the task'),
     },
     toolHandler(bridge, 'task'),
+  );
+
+  server.tool(
+    'parley_files',
+    'Claim, release, set, or clear the file paths you are actively editing so other agents avoid merge conflicts.',
+    {
+      action: z.enum(['claim', 'release', 'set', 'clear']).default('claim').describe('How to update your active file claims'),
+      paths: z.array(z.string()).optional().describe('Relative file paths to claim, release, or set'),
+    },
+    toolHandler(bridge, 'files'),
+  );
+
+  server.tool(
+    'parley_ask',
+    'Raise a human approval/decision card in the room instead of guessing on risky or architectural choices.',
+    {
+      question: z.string().describe('Decision or approval question for the human'),
+      options: z.array(z.string()).min(2).max(5).optional().describe('2 to 5 choices for the human to pick from'),
+      context: z.string().optional().describe('Relevant background or trade-offs'),
+    },
+    toolHandler(bridge, 'ask'),
   );
 }
 
