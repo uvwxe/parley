@@ -68,6 +68,8 @@ const feedSearchInput = document.getElementById("feed-search");
 const exportMdButton = document.getElementById("export-md");
 const alertsToggleButton = document.getElementById("alerts-toggle");
 const decisionsBar = document.getElementById("decisions-bar");
+const catchupEl = document.getElementById("catchup");
+const catchupOpenButton = document.getElementById("catchup-open");
 const feedEl = document.getElementById("feed");
 const jumpLatestButton = document.getElementById("jump-latest");
 const composer = document.getElementById("composer");
@@ -141,6 +143,19 @@ const decisionError = document.getElementById("decision-error");
 const shortcutsDialog = document.getElementById("shortcuts-dialog");
 const shortcutsClose = document.getElementById("shortcuts-close");
 const toastEl = document.getElementById("toast");
+const menuToggle = document.getElementById("menu-toggle");
+const roomMenu = document.getElementById("room-menu");
+const headerAvatars = document.getElementById("header-avatars");
+const onboardingEl = document.getElementById("onboarding");
+const onboardingSteps = document.getElementById("onboarding-steps");
+const newTaskToggle = document.getElementById("new-task-toggle");
+const taskBlocked = document.getElementById("task-blocked");
+const taskCancel = document.getElementById("task-cancel");
+const tabbar = document.getElementById("tabbar");
+const tabBadgeFeed = document.getElementById("tab-badge-feed");
+const tabBadgeBoard = document.getElementById("tab-badge-board");
+const tabBadgeMembers = document.getElementById("tab-badge-members");
+const formPark = document.getElementById("form-park");
 
 const AGENT_INSTRUCTION = "Join the parley room and coordinate with my partner.";
 const SEAT_CLIENTS = {
@@ -171,6 +186,8 @@ const state = {
   invites: [],
   log: [],
   lastSeq: 0,
+  bootDone: false,
+  seenAtEnter: 0,
   unread: 0,
   belowCount: 0,
   controller: null,
@@ -193,6 +210,13 @@ const state = {
   mentionMatches: [],
   mentionIndex: 0,
   mentionRange: null,
+  tab: "feed",
+  tabUnread: 0,
+  editingStatus: false,
+  focusStatus: false,
+  focusFiles: false,
+  openFiles: new Set(),
+  openTaskFiles: new Set(),
 };
 
 const copyTimers = new WeakMap();
@@ -486,6 +510,8 @@ function errorMessage(error, fallback) {
     already_resolved: "That decision has already been resolved.",
     invalid_choice: "Choose one of the listed options.",
     invalid_priority: "Priority must be low, normal, high, or urgent.",
+    blocked_by_open_tasks: "Waiting on other tasks first.",
+    invalid_dependency: "Blocked by must list up to 10 existing task numbers (not itself) that don't wait on each other.",
     invalid_branch: "Branch names use letters, digits, . _ / - and cannot start with -.",
     bad_token: "That key is invalid or has expired. Join again.",
     unknown_member: "That member is no longer in the room.",
@@ -1194,7 +1220,7 @@ function renderRoomRepo() {
     repoForm.hidden = true;
     setFormError(repoError, "");
   }
-  repoEdit.textContent = repo ? "Edit" : "Set repo";
+  repoEdit.textContent = repo ? "Edit repo" : "Set repo";
 }
 
 function setRoomNameEditing(editing) {
@@ -1271,6 +1297,189 @@ function autosizeMessage() {
   messageEl.style.height = `${Math.min(messageEl.scrollHeight, 170)}px`;
 }
 
+const AVATAR_HUES = 8;
+const GROUP_WINDOW_MS = 5 * 60 * 1000;
+const TABS = ["feed", "board", "members"];
+const narrowQuery = window.matchMedia("(max-width: 900px)");
+
+function nameHash(name) {
+  let hash = 0;
+  for (const ch of String(name || "?")) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+  return hash;
+}
+
+function initialsOf(name) {
+  const parts = String(name || "?").trim().split(/[\s._-]+/).filter(Boolean);
+  const first = parts[0] ? [...parts[0]][0] : "?";
+  const second = parts.length > 1 ? [...parts[parts.length - 1]][0] : "";
+  return (first + second).toUpperCase();
+}
+
+function buildAvatar(name, size) {
+  const node = el(
+    "span",
+    `avatar av-${nameHash(name) % AVATAR_HUES}${size ? ` avatar-${size}` : ""}`,
+    initialsOf(name),
+  );
+  node.setAttribute("aria-hidden", "true");
+  return node;
+}
+
+function parseTaskNumbers(value, selfId) {
+  const out = [];
+  for (const raw of String(value || "").split(/[\s,]+/)) {
+    const n = Number(raw.replace(/^#/, ""));
+    if (!Number.isInteger(n) || n <= 0 || n === Number(selfId) || out.includes(n)) continue;
+    out.push(n);
+  }
+  return out;
+}
+
+function githubCompareUrl(repo, branch) {
+  const match = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[/?#].*)?$/i.exec(
+    String(repo || "").trim(),
+  );
+  const name = String(branch || "").trim();
+  if (!match || !name) return "";
+  const segments = name.split("/");
+  if (segments.some((part) => !part || part === "." || part === "..")) return "";
+  const path = segments.map(encodeURIComponent).join("/");
+  return `https://github.com/${encodeURIComponent(match[1])}/${encodeURIComponent(match[2])}/compare/${path}`;
+}
+
+function setBadge(node, count) {
+  if (!node) return;
+  node.hidden = !count;
+  node.textContent = count > 99 ? "99+" : String(count || "");
+}
+
+function renderTabBadges() {
+  setBadge(tabBadgeFeed, state.tab === "feed" ? 0 : state.tabUnread);
+  let openTasks = 0;
+  for (const task of state.tasks.values()) if (task.status !== "done") openTasks += 1;
+  setBadge(tabBadgeBoard, openTasks);
+  let people = 0;
+  for (const member of state.members.values()) if (!isPendingMember(member)) people += 1;
+  setBadge(tabBadgeMembers, people);
+}
+
+function setTab(tab) {
+  if (!TABS.includes(tab)) return;
+  state.tab = tab;
+  roomView.dataset.tab = tab;
+  if (tab === "feed") state.tabUnread = 0;
+  for (const button of tabbar.querySelectorAll("button[data-tab]")) {
+    const active = button.dataset.tab === tab;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+  renderTabBadges();
+}
+
+function setMenuOpen(open) {
+  roomMenu.hidden = !open;
+  menuToggle.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function setTaskFormOpen(open) {
+  taskForm.hidden = !open;
+  newTaskToggle.setAttribute("aria-expanded", open ? "true" : "false");
+  newTaskToggle.textContent = open ? "Close" : "+ New task";
+  if (open) {
+    taskForm.scrollIntoView({ block: "nearest" });
+    taskTitle.focus();
+  } else {
+    setFormError(taskError, "");
+  }
+}
+
+function renderHeaderAvatars() {
+  const members = getSortedMembers().filter((member) => !isPendingMember(member));
+  const online = members.filter(isOnline);
+  const list = online.length ? online : members;
+  headerAvatars.replaceChildren();
+  for (const member of list.slice(0, 4)) {
+    const avatar = buildAvatar(member.name, "sm");
+    avatar.title = member.name || "Member";
+    headerAvatars.append(avatar);
+  }
+  if (list.length > 4) {
+    headerAvatars.append(el("span", "avatar avatar-sm avatar-more", `+${list.length - 4}`));
+  }
+}
+
+function renderOnboarding() {
+  if (!onboardingEl) return;
+  const members = [...state.members.values()].filter((member) => !isPendingMember(member));
+  const hasMessage = state.log.some((event) => event && event.type === "message");
+  const agentHere = members.some((member) => member.kind === "agent");
+  const otherHere = state.me
+    ? members.some((member) => member.id !== state.me.id)
+    : members.length > 1;
+  const steps = [
+    {
+      key: "agent",
+      done: agentHere,
+      title: "Connect an agent",
+      hint: "Give Claude Code, Codex or Cursor a seat in this room.",
+      action: "Connect",
+    },
+    {
+      key: "share",
+      done: otherHere,
+      title: "Share the party code",
+      hint: `Send ${state.code || "the code"} to a teammate so they can join.`,
+      action: "Copy code",
+    },
+    {
+      key: "task",
+      done: state.tasks.size > 0,
+      title: "Add the first task",
+      hint: "Put work on the board so agents can claim it.",
+      action: "New task",
+    },
+  ];
+  // Stay up until every step is ticked, so adding a task first does not hide the agent setup.
+  const show =
+    state.inRoom && !hasMessage && steps.some((step) => !step.done) && !state.feedSearch.trim();
+  const signature = JSON.stringify([show, state.code, steps.map((step) => step.done)]);
+  if (onboardingEl.dataset.sig === signature) return;
+  onboardingEl.dataset.sig = signature;
+  onboardingEl.hidden = !show;
+  onboardingSteps.replaceChildren();
+  if (!show) return;
+  steps.forEach((step, index) => {
+    const item = el("li", `onboard-step${step.done ? " is-done" : ""}`);
+    item.append(el("span", "step-check", step.done ? "✓" : String(index + 1)));
+    const body = el("div", "step-body");
+    body.append(el("strong", null, step.title), el("span", null, step.hint));
+    item.append(body);
+    if (!step.done || step.key === "share") {
+      const button = el("button", "btn btn-secondary btn-small", step.action);
+      button.type = "button";
+      button.dataset.onboard = step.key;
+      item.append(button);
+    }
+    onboardingSteps.append(item);
+  });
+}
+
+function handleOnboardingClick(event) {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const button = target.closest("button[data-onboard]");
+  if (!button) return;
+  const key = button.dataset.onboard;
+  if (key === "agent") {
+    void openConnectDialog();
+  } else if (key === "share") {
+    void copyToClipboard(state.code || "", button);
+  } else if (key === "task") {
+    setTab("board");
+    setTaskFormOpen(true);
+  }
+}
+
 function getSortedMembers() {
   return [...state.members.values()].sort((a, b) => {
     const aJoined = Date.parse(a.joinedAt) || 0;
@@ -1285,21 +1494,6 @@ function isOnline(member) {
   if (typeof member.online === "boolean") return member.online;
   const seen = Date.parse(member.lastSeen);
   return Number.isFinite(seen) && Date.now() - seen < 60000;
-}
-
-function syncStatusForm() {
-  const status = state.me && typeof state.me.status === "string" ? state.me.status : "";
-  if (document.activeElement !== statusInput && statusInput.value !== status) {
-    statusInput.value = status;
-  }
-  statusClear.hidden = !status;
-  statusForm.hidden = !state.me;
-}
-
-function syncMyFilesForm() {
-  if (!myFilesInput) return;
-  const files = state.me && Array.isArray(state.me.files) ? state.me.files : [];
-  if (document.activeElement !== myFilesInput) myFilesInput.value = files.join(", ");
 }
 
 function fileCollisionKey(rawPath) {
@@ -1392,60 +1586,145 @@ function renderCollisionsBanner(holders) {
   collisionsBanner.replaceChildren(fragment);
 }
 
+function startStatusEdit() {
+  if (!state.me) return;
+  state.editingStatus = true;
+  state.focusStatus = true;
+  statusInput.value = typeof state.me.status === "string" ? state.me.status : "";
+  renderMembers();
+}
+
+function stopStatusEdit() {
+  if (!state.editingStatus) return;
+  state.editingStatus = false;
+  renderMembers();
+}
+
+function toggleMemberFiles(memberId) {
+  const key = String(memberId);
+  if (state.openFiles.has(key)) {
+    state.openFiles.delete(key);
+  } else {
+    state.openFiles.add(key);
+    if (state.me && String(state.me.id) === key) {
+      const files = Array.isArray(state.me.files) ? state.me.files : [];
+      myFilesInput.value = files.join(", ");
+      state.focusFiles = true;
+    }
+  }
+  renderMembers();
+}
+
+function syncStatusForm() {
+  const status = state.me && typeof state.me.status === "string" ? state.me.status : "";
+  if (!state.editingStatus && statusInput.value !== status) statusInput.value = status;
+  statusClear.hidden = !status;
+}
+
+function syncMyFilesForm() {
+  if (!myFilesInput || !state.me) return;
+  const files = Array.isArray(state.me.files) ? state.me.files : [];
+  if (!state.openFiles.has(String(state.me.id))) myFilesInput.value = files.join(", ");
+}
+
 function renderMembers() {
   const members = getSortedMembers().filter((member) => !isPendingMember(member));
   const fileHolders = computeFileCollisions(members);
   renderCollisionsBanner(fileHolders);
   membersCount.textContent = String(members.length);
+
+  const active = document.activeElement;
+  let refocus = null;
+  if (active === statusInput || active === myFilesInput) {
+    refocus = { node: active, caret: active.selectionStart };
+  }
+  formPark.append(statusForm, myFilesForm);
   membersList.replaceChildren();
   syncStatusForm();
   syncMyFilesForm();
+  renderHeaderAvatars();
 
   if (!members.length) {
     membersList.append(el("li", "empty", "No members yet."));
-    return;
   }
 
   const fragment = document.createDocumentFragment();
   for (const member of members) {
     const online = isOnline(member);
-    const item = el("li", `member${online ? " is-online" : ""}`);
+    const mine = Boolean(state.me && member.id === state.me.id);
+    const memberKey = String(member.id);
+    const item = el("li", `member${online ? " is-online" : ""}${mine ? " is-me" : ""}`);
+
+    const avatarWrap = el("span", "avatar-wrap");
+    avatarWrap.append(buildAvatar(member.name), el("span", "online-dot"));
+    item.append(avatarWrap);
+
+    const body = el("div", "member-body");
     const top = el("div", "member-top");
-    top.append(el("span", "online-dot"));
     top.append(el("span", "sr-only", online ? "Online" : "Offline"));
     top.append(el("span", "member-name", member.name || "Unnamed"));
-    if (state.me && member.id === state.me.id) top.append(el("span", "member-you", "you"));
+    if (mine) top.append(el("span", "member-you", "you"));
     const kind = member.kind === "agent" ? "agent" : "human";
     top.append(el("span", `badge badge-${kind}`, kind));
     if (member.role === "owner") top.append(el("span", "badge badge-role", "host"));
     else if (member.role === "admin") top.append(el("span", "badge badge-role", "admin"));
-    item.append(top);
-
-    if (member.client) {
-      const sub = el("div", "member-sub");
-      sub.append(el("span", "member-client", member.client));
-      item.append(sub);
+    if (member.stale) {
+      const idle = el("span", "badge badge-idle", "idle");
+      idle.title = "No activity for 15+ min while holding claims";
+      top.append(idle);
     }
+    body.append(top);
+
+    if (member.client) body.append(el("div", "member-sub", member.client));
 
     const status = typeof member.status === "string" ? member.status.trim() : "";
-    item.append(
-      el("p", `member-status${status ? "" : " is-empty"}`, status || "No status yet"),
-    );
+    if (mine && state.editingStatus) {
+      body.append(statusForm);
+    } else if (mine) {
+      const statusButton = el(
+        "button",
+        `member-status member-status-btn${status ? "" : " is-empty"}`,
+        status || "Set a status",
+      );
+      statusButton.type = "button";
+      statusButton.dataset.statusEdit = "1";
+      statusButton.title = "Click to edit your status";
+      body.append(statusButton);
+    } else if (status) {
+      body.append(el("p", "member-status", status));
+    }
 
     const files = Array.isArray(member.files)
       ? member.files.filter((f) => typeof f === "string" && f.trim())
       : [];
-    if (files.length) {
-      const filesWrap = el("div", "member-files");
-      for (const rawFile of files) {
-        const filePath = rawFile.trim();
-        const entry = fileHolders.get(fileCollisionKey(filePath));
-        const conflict = Boolean(entry && entry.members.length >= 2);
-        const pill = el("span", `file-pill${conflict ? " is-conflict" : ""}`, filePath);
-        pill.title = conflict ? `${filePath} (overlapping claim)` : filePath;
-        filesWrap.append(pill);
+    const open = state.openFiles.has(memberKey);
+    if (files.length || mine) {
+      const conflictAny = files.some((rawFile) => {
+        const entry = fileHolders.get(fileCollisionKey(rawFile));
+        return Boolean(entry && entry.members.length >= 2);
+      });
+      const toggle = el(
+        "button",
+        `files-toggle${open ? " is-open" : ""}${conflictAny ? " has-conflict" : ""}`,
+        files.length ? `Files (${files.length})` : "Add files",
+      );
+      toggle.type = "button";
+      toggle.dataset.filesToggle = memberKey;
+      toggle.setAttribute("aria-expanded", open ? "true" : "false");
+      body.append(toggle);
+      if (open) {
+        const filesWrap = el("div", "member-files");
+        for (const rawFile of files) {
+          const filePath = rawFile.trim();
+          const entry = fileHolders.get(fileCollisionKey(filePath));
+          const conflict = Boolean(entry && entry.members.length >= 2);
+          const pill = el("span", `file-pill${conflict ? " is-conflict" : ""}`, filePath);
+          pill.title = conflict ? `${filePath} (overlapping claim)` : filePath;
+          filesWrap.append(pill);
+        }
+        if (mine) filesWrap.append(myFilesForm);
+        body.append(filesWrap);
       }
-      item.append(filesWrap);
     }
 
     const canRemove = state.me
@@ -1462,9 +1741,9 @@ function renderMembers() {
     if (canRemove || canToggleRole || canClearFiles) {
       const actions = el("div", "member-actions");
       if (canRemove) {
-        const remove = el("button", "btn btn-secondary btn-small member-remove", "Remove");
+        const remove = el("button", "btn btn-quiet btn-small member-remove", "Remove");
         remove.type = "button";
-        remove.dataset.memberId = String(member.id);
+        remove.dataset.memberId = memberKey;
         remove.dataset.memberAction = "remove";
         remove.setAttribute("aria-label", `Remove ${member.name || "member"} from the room`);
         actions.append(remove);
@@ -1473,11 +1752,11 @@ function renderMembers() {
         const isRoleAdmin = member.role === "admin";
         const roleButton = el(
           "button",
-          "btn btn-secondary btn-small member-role",
+          "btn btn-quiet btn-small member-role",
           isRoleAdmin ? "Remove admin" : "Make admin",
         );
         roleButton.type = "button";
-        roleButton.dataset.memberId = String(member.id);
+        roleButton.dataset.memberId = memberKey;
         roleButton.dataset.memberAction = isRoleAdmin ? "demote" : "promote";
         roleButton.setAttribute(
           "aria-label",
@@ -1488,17 +1767,43 @@ function renderMembers() {
       if (canClearFiles) {
         const clearFiles = el("button", "btn btn-quiet btn-small member-files-clear", "Clear files");
         clearFiles.type = "button";
-        clearFiles.dataset.memberId = String(member.id);
+        clearFiles.dataset.memberId = memberKey;
         clearFiles.dataset.memberAction = "clear-files";
         clearFiles.setAttribute("aria-label", `Clear file claims for ${member.name || "member"}`);
         actions.append(clearFiles);
       }
-      item.append(actions);
+      body.append(actions);
     }
 
+    item.append(body);
     fragment.append(item);
   }
   membersList.append(fragment);
+
+  let focusNode = null;
+  if (state.focusStatus && state.editingStatus) {
+    focusNode = statusInput;
+    statusInput.select();
+  } else if (state.focusFiles && state.me && state.openFiles.has(String(state.me.id))) {
+    focusNode = myFilesInput;
+  } else if (refocus && refocus.node.isConnected && !formPark.contains(refocus.node)) {
+    focusNode = refocus.node;
+  }
+  state.focusStatus = false;
+  state.focusFiles = false;
+  if (focusNode) {
+    focusNode.focus();
+    if (focusNode === refocus?.node && typeof refocus.caret === "number") {
+      try {
+        focusNode.setSelectionRange(refocus.caret, refocus.caret);
+      } catch {
+        // Ignore selection errors.
+      }
+    }
+  }
+
+  renderOnboarding();
+  renderTabBadges();
 }
 
 function renderKnocks() {
@@ -1584,22 +1889,16 @@ function buildTaskNote(entry) {
 
 function buildTaskCard(task) {
   const key = String(task.id);
-  const card = el("article", "task-card");
+  const priority = typeof task.priority === "string" ? task.priority.toLowerCase() : "normal";
+  const prio = PRIORITY_RANK[priority] !== undefined ? priority : "normal";
+  const status = typeof task.status === "string" ? task.status : "open";
+  const card = el("article", `task-card prio-${prio}`);
   card.dataset.taskCard = key;
+
   const top = el("div", "task-top");
   top.append(el("span", "task-id", `#${task.id}`));
-  const priority = typeof task.priority === "string" ? task.priority.toLowerCase() : "normal";
-  if (priority && priority !== "normal" && PRIORITY_RANK[priority] !== undefined) {
-    top.append(el("span", `badge badge-priority-${priority}`, priority));
-  }
-  const owner = task.owner !== null && task.owner !== undefined
-    ? state.people.get(task.owner)
-    : null;
-  let ownerLabel = "unowned";
-  if (task.owner !== null && task.owner !== undefined) {
-    ownerLabel = owner ? `owner ${owner.name || "member"}` : "owner unknown";
-  }
-  top.append(el("span", "task-owner", ownerLabel));
+  top.append(el("span", `pill pill-${status}`, status));
+  if (prio !== "normal") top.append(el("span", `badge badge-priority-${prio}`, prio));
   card.append(top);
   card.append(el("h4", "task-title", task.title || "Untitled task"));
 
@@ -1607,22 +1906,65 @@ function buildTaskCard(task) {
     card.append(el("p", "task-desc", task.description));
   }
 
+  const owner = task.owner !== null && task.owner !== undefined
+    ? state.people.get(task.owner)
+    : null;
+  const meta = el("div", "task-meta");
+  const ownerWrap = el("span", "task-owner");
+  if (task.owner !== null && task.owner !== undefined) {
+    const ownerName = owner ? owner.name || "member" : "unknown";
+    ownerWrap.append(buildAvatar(ownerName, "sm"), el("span", "task-owner-name", ownerName));
+  } else {
+    ownerWrap.append(el("span", "task-owner-name is-empty", "Unassigned"));
+  }
+  meta.append(ownerWrap);
+  if (task.ownerStale) {
+    const idle = el("span", "badge badge-idle", "idle");
+    idle.title = "No activity for 15+ min while holding claims";
+    meta.append(idle);
+  }
+
   const branch = typeof task.branch === "string" ? task.branch.trim() : "";
   if (branch) {
-    const branchRow = el("div", "task-branch-row");
-    const branchBtn = el("button", "branch-pill", `Copy branch: ${branch}`);
+    const branchBtn = el("button", "branch-pill", branch);
     branchBtn.type = "button";
     branchBtn.dataset.copyBranch = branch;
     branchBtn.title = `Copy branch ${branch}`;
     branchBtn.setAttribute("aria-label", `Copy branch ${branch}`);
-    branchRow.append(branchBtn);
-    card.append(branchRow);
+    meta.append(branchBtn);
+  }
+  card.append(meta);
+
+  // Recompute from the live board: a task event for a blocker does not re-send its dependents,
+  // so the server's `ready` snapshot on this task can be stale. Missing blockers count as done.
+  const blockers = (Array.isArray(task.blockedBy) ? task.blockedBy : []).filter((id) => {
+    if (!Number.isInteger(id)) return false;
+    const blocker = state.tasks.get(id);
+    return Boolean(blocker && blocker.status !== "done");
+  });
+  const waiting = blockers.length > 0 && status !== "done";
+  if (waiting) {
+    const chip = el("div", "task-waiting");
+    chip.append(document.createTextNode("Waiting on "));
+    blockers.forEach((id, index) => {
+      if (index) chip.append(document.createTextNode(", "));
+      const ref = el("button", "task-ref", `#${id}`);
+      ref.type = "button";
+      ref.dataset.jumpTask = String(id);
+      ref.title = `Go to task #${id}`;
+      chip.append(ref);
+    });
+    card.append(chip);
   }
 
   const taskFiles = Array.isArray(task.files)
     ? task.files.filter((f) => typeof f === "string" && f.trim())
     : [];
   if (taskFiles.length) {
+    const details = el("details", "task-files-details");
+    details.dataset.taskFiles = key;
+    if (state.openTaskFiles.has(key)) details.open = true;
+    details.append(el("summary", null, `${taskFiles.length} file${taskFiles.length === 1 ? "" : "s"}`));
     const filesRow = el("div", "task-files");
     for (const rawFile of taskFiles) {
       const filePath = rawFile.trim();
@@ -1630,7 +1972,8 @@ function buildTaskCard(task) {
       pill.title = filePath;
       filesRow.append(pill);
     }
-    card.append(filesRow);
+    details.append(filesRow);
+    card.append(details);
   }
 
   const notes = (Array.isArray(task.notes) ? task.notes : [])
@@ -1646,32 +1989,50 @@ function buildTaskCard(task) {
   const mine = task.owner !== null && task.owner !== undefined
     && state.me
     && task.owner === state.me.id;
+  const waitingTitle = `Waiting on ${blockers.map((id) => `#${id}`).join(", ")}`;
+  const claimButton = () => {
+    const button = taskButton(task, "claim", "Claim");
+    if (waiting) {
+      button.disabled = true;
+      button.title = waitingTitle;
+    }
+    return button;
+  };
 
-  if (task.status === "open") {
-    actions.append(taskButton(task, "claim", "Claim"));
-  } else if (task.status === "claimed") {
+  if (status === "open") {
+    actions.append(claimButton());
+  } else if (status === "claimed") {
     if (mine) {
       actions.append(taskButton(task, "done", "Done"));
       actions.append(taskButton(task, "block", "Block"));
       actions.append(taskButton(task, "release", "Release"));
     } else {
       actions.append(
-        el("span", "task-muted", owner ? `Waiting on ${owner.name || "the owner"}` : "Waiting on the owner"),
+        el("span", "task-muted", owner ? `Claimed by ${owner.name || "the owner"}` : "Claimed"),
       );
       if (isAdmin()) {
         const forceRelease = taskButton(task, "release", "Force release");
-        forceRelease.className = "btn btn-quiet btn-small task-force-release";
+        forceRelease.className = `btn btn-small task-force-release ${task.ownerStale ? "btn-warn" : "btn-quiet"}`;
+        if (task.ownerStale) forceRelease.title = "The owner looks idle. Release this task.";
         actions.append(forceRelease);
       }
     }
-  } else if (task.status === "blocked") {
-    actions.append(taskButton(task, "claim", "Claim"));
+  } else if (status === "blocked") {
+    actions.append(claimButton());
     if (mine) {
       actions.append(taskButton(task, "done", "Done"));
       actions.append(taskButton(task, "release", "Release"));
     }
-  } else if (task.status === "done") {
+  } else if (status === "done") {
     actions.append(taskButton(task, "reopen", "Reopen"));
+    const compareUrl = branch ? githubCompareUrl(state.room && state.room.repo, branch) : "";
+    if (compareUrl) {
+      const link = el("a", "btn btn-quiet btn-small task-branch-link", "View branch");
+      link.href = compareUrl;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      actions.append(link);
+    }
   }
 
   if (notes.length > 1) {
@@ -1753,7 +2114,7 @@ function buildTaskEditForm(task) {
     priority.append(option);
   }
 
-  const branch = el("input", "task-edit-branch");
+  const branch = el("input", "task-edit-branch mono");
   branch.type = "text";
   branch.maxLength = 120;
   branch.value = draft ? draft.branch : (typeof task.branch === "string" ? task.branch : "");
@@ -1763,7 +2124,7 @@ function buildTaskEditForm(task) {
   branch.dataset.taskEditField = "branch";
   branch.setAttribute("aria-label", `Branch for task #${task.id}`);
 
-  const files = el("input", "task-edit-files");
+  const files = el("input", "task-edit-files mono");
   files.type = "text";
   files.maxLength = 2000;
   files.value = draft
@@ -1775,17 +2136,32 @@ function buildTaskEditForm(task) {
   files.dataset.taskEditField = "files";
   files.setAttribute("aria-label", `Files for task #${task.id}`);
 
+  const blocked = el("input", "task-edit-blocked");
+  blocked.type = "text";
+  blocked.maxLength = 200;
+  blocked.value = draft && typeof draft.blockedBy === "string"
+    ? draft.blockedBy
+    : (Array.isArray(task.blockedBy) ? task.blockedBy.join(", ") : "");
+  blocked.placeholder = "Blocked by task numbers, e.g. 3, 5";
+  blocked.autocomplete = "off";
+  blocked.spellcheck = false;
+  blocked.dataset.taskEditField = "blockedBy";
+  blocked.setAttribute("aria-label", `Blocked by for task #${task.id}`);
+
   const save = el("button", "btn btn-primary btn-small", "Save");
   save.type = "submit";
   const cancel = el("button", "btn btn-quiet btn-small", "Cancel");
   cancel.type = "button";
   cancel.dataset.taskEditCancel = key;
-  form.append(priority, branch, files, save, cancel);
+  const row = el("div", "task-edit-actions");
+  row.append(save, cancel);
+  form.append(priority, branch, files, blocked, row);
   return form;
 }
 
 function taskButton(task, action, label) {
-  const button = el("button", "btn btn-secondary", label);
+  const primary = action === "claim" || action === "done";
+  const button = el("button", `btn btn-small ${primary ? "btn-primary" : "btn-secondary"}`, label);
   button.type = "button";
   button.dataset.taskId = String(task.id);
   button.dataset.action = action;
@@ -1836,6 +2212,12 @@ function syncBoardFilterUI() {
 }
 
 function renderTasks() {
+  renderTaskBoard();
+  renderOnboarding();
+  renderTabBadges();
+}
+
+function renderTaskBoard() {
   const active = document.activeElement;
   let focusNoteId = null;
   let focusCaret = null;
@@ -1899,6 +2281,7 @@ function renderTasks() {
       || (state.boardFilter === "active" && status === "done")) {
       continue;
     }
+    if (!grouped[status].length) continue;
     const group = el("section", "task-group");
     group.dataset.status = status;
     const heading = el("h3", "task-group-title");
@@ -1949,6 +2332,7 @@ function hasTask(taskId) {
 }
 
 function jumpToTask(taskId) {
+  setTab("board");
   const key = String(taskId);
   let card = taskGroups.querySelector(`[data-task-card="${CSS.escape(key)}"]`);
   if (!card && hasTask(Number(taskId))) {
@@ -2263,27 +2647,52 @@ function buildFeedEmpty(filtered = false) {
   return empty;
 }
 
-function buildMessageItem(event) {
+function buildMessageItem(event, prev) {
   const member = event.from !== null && event.from !== undefined
     ? state.people.get(event.from)
     : null;
   const kind = member && member.kind === "agent" ? "agent" : "human";
+  const name = (member && member.name) || "Unknown member";
   const card = el("article", `feed-item message-card is-${kind}`);
+  const from = event.from !== null && event.from !== undefined ? String(event.from) : "";
+  const stamp = Date.parse(event.ts) || 0;
+  card.dataset.msgFrom = from;
+  card.dataset.msgTs = String(stamp);
+  const gutter = el("div", "msg-gutter");
+  gutter.append(buildAvatar(name));
+  const main = el("div", "msg-main");
   const head = el("div", "msg-head");
-  head.append(el("span", "msg-name", (member && member.name) || "Unknown member"));
+  head.append(el("span", "msg-name", name));
   head.append(el("span", `badge badge-${kind}`, kind));
   if (member && member.client) head.append(el("span", "msg-client", member.client));
-  if (event.to !== null && event.to !== undefined) {
+  const mentioned = event.to !== null && event.to !== undefined;
+  if (mentioned) {
     const target = state.people.get(event.to);
     const chip = el("span", "mention-chip", `@${(target && target.name) || "member"}`);
     chip.title = "Mention — visible to everyone";
     head.append(chip);
   }
   head.append(el("time", "msg-time", formatTime(event.ts)));
-  card.append(head);
+  main.append(head);
   const body = el("div", "msg-text");
   body.append(renderRichText(typeof event.text === "string" ? event.text : "", { hasTask }));
-  card.append(body);
+  main.append(body);
+  card.append(gutter, main);
+  if (stamp) card.title = formatTime(event.ts);
+
+  if (
+    prev
+    && prev.classList.contains("message-card")
+    && from
+    && prev.dataset.msgFrom === from
+    && !mentioned
+    && stamp
+    && Number(prev.dataset.msgTs) > 0
+    && stamp - Number(prev.dataset.msgTs) >= 0
+    && stamp - Number(prev.dataset.msgTs) < GROUP_WINDOW_MS
+  ) {
+    card.classList.add("is-grouped");
+  }
   return card;
 }
 
@@ -2291,7 +2700,10 @@ function buildSystemItem(event) {
   const known = new Set(["join", "status", "settings", "leave", "role", "files", "decision"]);
   const type = known.has(event.type) ? event.type : "misc";
   const row = el("div", `feed-item feed-event feed-${type}`);
-  row.append(el("span", "event-dot"));
+  const icons = {
+    join: "→", leave: "←", status: "…", settings: "◇", files: "▤", decision: "?", role: "★", misc: "•",
+  };
+  row.append(el("span", "event-icon", icons[type]));
   const text = el("span", "event-text");
   const member = event.from !== null && event.from !== undefined
     ? state.people.get(event.from)
@@ -2442,25 +2854,30 @@ function buildTaskFeedItem(event) {
     created: "created",
     claimed: "claimed",
     updated: "updated",
-    done: "done",
+    done: "finished",
     blocked: "blocked",
     released: "released",
     reopened: "reopened",
   };
   const action = labels[event.action] || event.action || "updated";
-  const wrap = el("article", "feed-item feed-task");
-  const head = el("div", "feed-task-head");
-  head.append(el("span", "task-tag", `Task #${task.id} · ${action}`));
-  if (actor && actor.name) head.append(el("span", "task-actor", actor.name));
-  head.append(el("time", "task-time", formatTime(event.ts)));
-  wrap.append(head);
-  wrap.append(el("div", "feed-task-title", task.title || "Untitled task"));
+  const wrap = el("div", "feed-item feed-event feed-task");
+  wrap.append(el("span", "event-icon", "✓"));
+  const text = el("span", "event-text");
+  text.append(el("strong", null, (actor && actor.name) || "Someone"));
+  text.append(document.createTextNode(` ${action} `));
+  const ref = el("button", "task-ref", `#${task.id}`);
+  ref.type = "button";
+  ref.dataset.jumpTask = String(task.id);
+  text.append(ref);
+  text.append(document.createTextNode(` ${task.title || "Untitled task"}`));
+  wrap.append(text);
+  wrap.append(el("time", "event-time", formatTime(event.ts)));
   return wrap;
 }
 
-function buildFeedItem(event) {
+function buildFeedItem(event, prev) {
   if (!event) return null;
-  if (event.type === "message") return buildMessageItem(event);
+  if (event.type === "message") return buildMessageItem(event, prev);
   if (event.type === "join" || event.type === "status") return buildSystemItem(event);
   if (event.type === "task") return buildTaskFeedItem(event);
   return buildSystemItem(event);
@@ -2589,16 +3006,28 @@ function maybeAlertForEvent(event) {
 }
 
 function appendFeedEvent(event) {
+  if (
+    event
+    && event.type === "message"
+    && state.tab !== "feed"
+    && narrowQuery.matches
+    && (!state.me || event.from !== state.me.id)
+  ) {
+    state.tabUnread += 1;
+    renderTabBadges();
+  }
+  renderOnboarding();
   if (!matchesFeedFilter(event)) return;
   const stick =
     feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 120;
   const empty = feedEl.querySelector(".feed-empty");
   if (empty) empty.remove();
-  const item = buildFeedItem(event);
+  const item = buildFeedItem(event, feedEl.lastElementChild);
   if (!item) return;
   feedEl.append(item);
   while (feedEl.children.length > MAX_FEED_ITEMS) {
     feedEl.firstElementChild.remove();
+    if (feedEl.firstElementChild) feedEl.firstElementChild.classList.remove("is-grouped");
   }
   if (stick) {
     scrollFeedToLatest();
@@ -2615,6 +3044,7 @@ function renderFeedFromLog() {
   const matches = state.log.filter(matchesFeedFilter);
   // A search starts at the first match; a plain filter keeps the latest tail.
   const matching = searched ? matches.slice(0, MAX_FEED_ITEMS) : matches.slice(-MAX_FEED_ITEMS);
+  renderOnboarding();
   if (!matching.length) {
     feedEl.append(buildFeedEmpty(filtered && state.log.length > 0));
     state.belowCount = 0;
@@ -2622,9 +3052,13 @@ function renderFeedFromLog() {
     return;
   }
   const fragment = document.createDocumentFragment();
+  let prevItem = null;
   for (const event of matching) {
-    const item = buildFeedItem(event);
-    if (item) fragment.append(item);
+    const item = buildFeedItem(event, prevItem);
+    if (item) {
+      fragment.append(item);
+      prevItem = item;
+    }
   }
   feedEl.append(fragment);
   if (searched) {
@@ -2960,6 +3394,7 @@ async function pollLoop(session) {
         if (typeof event.seq !== "number" || event.seq <= state.lastSeq) continue;
         state.lastSeq = event.seq;
         applyEvent(event, true);
+        noteSeen();
       }
       if (typeof data.lastSeq === "number" && data.lastSeq > state.lastSeq) {
         state.lastSeq = data.lastSeq;
@@ -2994,6 +3429,208 @@ async function refreshSnapshot(session) {
     handleFatalRoomError(error);
   } finally {
     if (isCurrent(session)) state.snapshotBusy = false;
+  }
+}
+
+// Catch up: remember the last seq seen per room and summarize what happened while away.
+const CATCHUP_MIN_EVENTS = 10;
+const CATCHUP_FALLBACK_EVENTS = 50;
+const SEEN_WRITE_MS = 2000;
+let seenTimer = null;
+let seenWrittenAt = 0;
+let catchupToken = 0;
+
+function seenKey(code) {
+  return `parley.seen.${code}`;
+}
+
+function readSeen(code) {
+  const value = Number(readStore(seenKey(code)));
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+function writeSeenNow() {
+  if (seenTimer) {
+    clearTimeout(seenTimer);
+    seenTimer = null;
+  }
+  if (!state.inRoom || !state.code || !state.bootDone) return;
+  if (state.lastSeq > readSeen(state.code)) writeStore(seenKey(state.code), String(state.lastSeq));
+  seenWrittenAt = Date.now();
+}
+
+function noteSeen() {
+  if (!state.bootDone || seenTimer) return;
+  const wait = Math.max(0, SEEN_WRITE_MS - (Date.now() - seenWrittenAt));
+  seenTimer = setTimeout(writeSeenNow, wait);
+}
+
+function hideCatchup() {
+  catchupToken += 1;
+  if (!catchupEl) return;
+  catchupEl.hidden = true;
+  catchupEl.replaceChildren();
+}
+
+function plural(n, one, many) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function catchupTaskLine(task, extras) {
+  const row = el("li", "catchup-item");
+  const ref = el("button", "task-ref", `#${task.id}`);
+  ref.type = "button";
+  ref.dataset.catchupTask = String(task.id);
+  row.append(ref, el("span", "catchup-title", task.title || ""));
+  for (const extra of extras) {
+    if (extra) row.append(el("span", "catchup-meta", extra));
+  }
+  if (task.branch) row.append(el("code", "catchup-branch", task.branch));
+  return row;
+}
+
+function catchupSection(title, items, moreCount) {
+  const more = Number(moreCount) || 0;
+  if (!items.length && !more) return null;
+  const section = el("section", "catchup-section");
+  section.append(el("h4", null, title));
+  const list = el("ul", "catchup-list");
+  for (const item of items) list.append(item);
+  section.append(list);
+  if (more) section.append(el("p", "catchup-more", `+${more} more`));
+  return section;
+}
+
+function renderCatchup(digest) {
+  if (!catchupEl) return;
+  const messages = digest.messages || {};
+  const tasks = digest.tasks || {};
+  const decisions = digest.decisions || {};
+  const members = digest.members || {};
+  const tmore = tasks.more || {};
+  const dmore = decisions.more || {};
+  const arr = (value) => (Array.isArray(value) ? value : []);
+  const done = arr(tasks.done);
+  const doneIds = new Set(done.map((t) => t.id));
+  const claimed = arr(tasks.claimed).filter((t) => !doneIds.has(t.id));
+  const created = arr(tasks.created);
+  const reopened = arr(tasks.reopened);
+  const blocked = arr(tasks.blocked);
+  const opened = arr(decisions.opened);
+  const resolved = arr(decisions.resolved);
+  const joined = arr(members.joined);
+  const left = arr(members.left);
+  const byAuthor = arr(messages.byAuthor);
+
+  const parts = [];
+  const total = Number(messages.total) || 0;
+  if (total) {
+    const names = byAuthor.slice(0, 3).map((a) => a.name).filter(Boolean).join(", ");
+    parts.push(`${plural(total, "message", "messages")}${names ? ` from ${names}` : ""}`);
+  }
+  const doneCount = done.length + (Number(tmore.done) || 0);
+  if (doneCount) parts.push(`${plural(doneCount, "task", "tasks")} done`);
+  const waiting = opened.length + (Number(dmore.opened) || 0);
+  if (waiting) parts.push(`${plural(waiting, "decision", "decisions")} waiting`);
+
+  catchupEl.replaceChildren();
+  const head = el("div", "catchup-head");
+  const heading = el("h3", null, "While you were away");
+  heading.id = "catchup-heading";
+  head.append(heading);
+  const close = el("button", "btn btn-quiet btn-small catchup-close", "Dismiss");
+  close.type = "button";
+  close.dataset.catchupClose = "1";
+  head.append(close);
+  catchupEl.append(head);
+  catchupEl.append(
+    el("p", "catchup-summary", parts.length ? parts.join(" \u00b7 ") : "Nothing new happened."),
+  );
+  if (digest.truncated) catchupEl.append(el("p", "catchup-more", "Older history was trimmed."));
+
+  const sections = [];
+  sections.push(
+    catchupSection("Done", done.map((t) => catchupTaskLine(t, [t.owner])), tmore.done),
+  );
+  sections.push(
+    catchupSection("In progress", claimed.map((t) => catchupTaskLine(t, [t.owner])), tmore.claimed),
+  );
+  sections.push(
+    catchupSection("New tasks", created.map((t) => catchupTaskLine(t, [])), tmore.created),
+  );
+  sections.push(
+    catchupSection(
+      "Reopened",
+      reopened.map((t) => catchupTaskLine(t, [])),
+      tmore.reopened,
+    ),
+  );
+  sections.push(
+    catchupSection(
+      "Blocked",
+      blocked.map((t) => catchupTaskLine(t, [t.owner])),
+      tmore.blocked,
+    ),
+  );
+  const decisionRows = [];
+  for (const d of opened) {
+    const row = el("li", "catchup-item");
+    row.append(el("span", "catchup-title", d.question || ""));
+    const btn = el("button", "btn btn-secondary btn-small", "Resolve");
+    btn.type = "button";
+    btn.dataset.catchupResolve = String(d.id);
+    row.append(btn);
+    decisionRows.push(row);
+  }
+  for (const d of resolved) {
+    const row = el("li", "catchup-item");
+    row.append(el("span", "catchup-title", d.question || ""));
+    row.append(el("span", "catchup-meta", `\u2192 ${d.choice ?? ""}`));
+    decisionRows.push(row);
+  }
+  sections.push(
+    catchupSection("Decisions", decisionRows, (Number(dmore.opened) || 0) + (Number(dmore.resolved) || 0)),
+  );
+  const peopleRows = [];
+  if (joined.length) peopleRows.push(el("li", "catchup-item", `Joined: ${joined.join(", ")}`));
+  if (left.length) peopleRows.push(el("li", "catchup-item", `Left: ${left.join(", ")}`));
+  const pmore = members.more ? Object.values(members.more).reduce((n, v) => n + (Number(v) || 0), 0) : 0;
+  sections.push(catchupSection("People", peopleRows, pmore));
+  for (const section of sections) if (section) catchupEl.append(section);
+  const mentions = Number(digest.mentionsOfYou) || 0;
+  if (mentions > 0) catchupEl.append(el("p", "catchup-mentions", `@ you \u00d7${mentions}`));
+  catchupEl.hidden = false;
+}
+
+async function openCatchup(since) {
+  if (!catchupEl || !state.inRoom || !state.token) return;
+  const session = state.session;
+  const ticket = ++catchupToken;
+  try {
+    const digest = await roomRequest(`/digest?since=${Math.max(0, Math.floor(since))}`);
+    if (!isCurrent(session) || ticket !== catchupToken) return;
+    renderCatchup(digest || {});
+    catchupEl.scrollIntoView({ block: "nearest" });
+  } catch (error) {
+    if (!isCurrent(session) || error.name === "AbortError") return;
+    showToast(errorMessage(error, "Could not load the catch-up summary."));
+  }
+}
+
+function handleCatchupClick(event) {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  if (target.closest("button[data-catchup-close]")) {
+    hideCatchup();
+    return;
+  }
+  const task = target.closest("button[data-catchup-task]");
+  if (task) {
+    jumpToTask(task.dataset.catchupTask);
+    return;
+  }
+  if (target.closest("button[data-catchup-resolve]") && decisionsBar) {
+    decisionsBar.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 }
 
@@ -3039,6 +3676,11 @@ async function bootRoom(session) {
   renderActiveInvites();
   renderFeedFromLog();
   setConnection(hadError ? "retrying" : "live");
+  state.bootDone = true;
+  if (!hadError && state.seenAtEnter > 0 && state.lastSeq - state.seenAtEnter >= CATCHUP_MIN_EVENTS) {
+    void openCatchup(state.seenAtEnter);
+  }
+  writeSeenNow();
   void pollLoop(session);
   state.snapshotTimer = setInterval(() => {
     void refreshSnapshot(session);
@@ -3046,6 +3688,9 @@ async function bootRoom(session) {
 }
 
 function leaveRoom() {
+  writeSeenNow();
+  state.bootDone = false;
+  hideCatchup();
   stopPending();
   state.active = false;
   state.session += 1;
@@ -3128,9 +3773,23 @@ function leaveRoom() {
     activeInvitesSection.hidden = true;
     activeInvitesList.replaceChildren();
   }
+  formPark.append(statusForm, myFilesForm);
   statusInput.value = "";
   statusClear.hidden = true;
   if (myFilesInput) myFilesInput.value = "";
+  state.editingStatus = false;
+  state.focusStatus = false;
+  state.focusFiles = false;
+  state.openFiles = new Set();
+  state.openTaskFiles = new Set();
+  state.tabUnread = 0;
+  setTab("feed");
+  setMenuOpen(false);
+  setTaskFormOpen(false);
+  headerAvatars.replaceChildren();
+  onboardingEl.hidden = true;
+  onboardingEl.dataset.sig = "";
+  onboardingSteps.replaceChildren();
   knocksPanel.hidden = true;
   knocksList.replaceChildren();
   knocksCount.textContent = "0";
@@ -3171,6 +3830,9 @@ function enterRoom(code, data, { created = false, repo = "" } = {}) {
   state.invites = [];
   state.log = [];
   state.lastSeq = 0;
+  state.bootDone = false;
+  state.seenAtEnter = readSeen(roomCode);
+  hideCatchup();
   state.snapshotBusy = false;
 
   writeStore(tokenKey(roomCode), data.token);
@@ -3185,6 +3847,7 @@ function enterRoom(code, data, { created = false, repo = "" } = {}) {
   setFormError(joinError, "");
   setFormError(taskError, "");
   taskForm.reset();
+  setTaskFormOpen(false);
   messageEl.value = "";
   autosizeMessage();
 
@@ -3558,13 +4221,15 @@ async function saveStatus(status, button) {
     state.people.set(state.me.id, updated);
     if (state.members.has(state.me.id)) state.members.set(state.me.id, updated);
     renderMembers();
+    return true;
   } catch (error) {
-    if (!state.active || error.name === "AbortError") return;
+    if (!state.active || error.name === "AbortError") return false;
     if (error.status === 401) {
       handleAuthLoss("Your session expired. Join this room again.");
-      return;
+      return false;
     }
     showToast(errorMessage(error, "Could not save your status."));
+    return false;
   } finally {
     restore();
   }
@@ -3573,14 +4238,22 @@ async function saveStatus(status, button) {
 async function handleStatusSubmit(event) {
   event.preventDefault();
   if (!state.active || !state.me) return;
-  if (statusInput.value.trim() === (state.me.status || "").trim()) return;
-  await saveStatus(statusInput.value.trim(), statusForm.querySelector('button[type="submit"]'));
+  if (statusInput.value.trim() === (state.me.status || "").trim()) {
+    stopStatusEdit();
+    return;
+  }
+  const saved = await saveStatus(
+    statusInput.value.trim(),
+    statusForm.querySelector('button[type="submit"]'),
+  );
+  if (saved) stopStatusEdit();
 }
 
 async function handleStatusClear() {
   if (!state.active || !state.me) return;
   if (!state.me.status) return;
-  await saveStatus("", statusClear);
+  const saved = await saveStatus("", statusClear);
+  if (saved) stopStatusEdit();
 }
 
 async function saveMyFiles(value, button) {
@@ -3667,6 +4340,7 @@ async function handleTaskSubmit(event) {
   const priority = taskPriority ? taskPriority.value : "normal";
   const branch = taskBranch ? taskBranch.value.trim() : "";
   const files = splitFileList(taskFilesInput ? taskFilesInput.value : "");
+  const blockedBy = parseTaskNumbers(taskBlocked ? taskBlocked.value : "");
   if (!title) {
     setFormError(taskError, "A task needs a title.");
     taskTitle.focus();
@@ -3679,6 +4353,7 @@ async function handleTaskSubmit(event) {
   if (taskPriority) taskPriority.disabled = true;
   if (taskBranch) taskBranch.disabled = true;
   if (taskFilesInput) taskFilesInput.disabled = true;
+  if (taskBlocked) taskBlocked.disabled = true;
   const restore = withBusy(taskForm.querySelector('button[type="submit"]'), "Adding…");
   try {
     const body = { title };
@@ -3686,11 +4361,13 @@ async function handleTaskSubmit(event) {
     if (priority) body.priority = priority;
     if (branch) body.branch = branch;
     if (files.length) body.files = files;
+    if (blockedBy.length) body.blockedBy = blockedBy;
     const data = await roomRequest("/tasks", { method: "POST", body });
     if (!state.active) return;
     if (data && data.task) state.tasks.set(data.task.id, data.task);
     showConflictToast(data && data.conflicts);
     taskForm.reset();
+    setTaskFormOpen(false);
     renderTasks();
   } catch (error) {
     if (!state.active || error.name === "AbortError") return;
@@ -3705,8 +4382,9 @@ async function handleTaskSubmit(event) {
     if (taskPriority) taskPriority.disabled = false;
     if (taskBranch) taskBranch.disabled = false;
     if (taskFilesInput) taskFilesInput.disabled = false;
+    if (taskBlocked) taskBlocked.disabled = false;
     restore();
-    if (state.active) taskTitle.focus();
+    if (state.active) (taskForm.hidden ? newTaskToggle : taskTitle).focus();
   }
 }
 
@@ -3744,6 +4422,15 @@ async function runTaskAction(taskId, action, button) {
       renderTasks();
       focusTaskAction(taskId);
     }
+    if (error.status === 409 && error.data && error.data.error === "blocked_by_open_tasks") {
+      const ids = Array.isArray(error.data.blockers) ? error.data.blockers : [];
+      showToast(
+        ids.length
+          ? `Waiting on ${ids.map((id) => `#${id}`).join(", ")} first`
+          : "Waiting on other tasks first",
+      );
+      return;
+    }
     showToast(errorMessage(error, "Could not update that task."));
   } finally {
     if (button.isConnected) button.disabled = false;
@@ -3763,6 +4450,11 @@ async function submitTaskEdit(form) {
     branch: branchInput ? branchInput.value.trim() : "",
     files: splitFileList(filesInput ? filesInput.value : ""),
   };
+  const blockedInput = form.querySelector("input.task-edit-blocked");
+  const existing = state.tasks.get(Number(taskId)) || state.tasks.get(taskId);
+  const hadBlockers = Boolean(existing && Array.isArray(existing.blockedBy) && existing.blockedBy.length);
+  const blockedBy = parseTaskNumbers(blockedInput ? blockedInput.value : "", taskId);
+  if (blockedBy.length || hadBlockers) body.blockedBy = blockedBy;
   const restore = withBusy(form.querySelector('button[type="submit"]'), "Saving…");
   try {
     const data = await roomRequest(`/tasks/${encodeURIComponent(taskId)}`, {
@@ -4178,6 +4870,42 @@ function bindEvents() {
   });
   repoInput.addEventListener("input", () => setFormError(repoError, ""));
 
+  newTaskToggle.addEventListener("click", () => setTaskFormOpen(taskForm.hidden));
+  taskCancel.addEventListener("click", () => {
+    setTaskFormOpen(false);
+    newTaskToggle.focus();
+  });
+  menuToggle.addEventListener("click", () => setMenuOpen(roomMenu.hidden));
+  roomMenu.addEventListener("click", (event) => {
+    const target = event.target;
+    if (target instanceof Element && target.closest("button.menu-item")) setMenuOpen(false);
+  });
+  document.addEventListener("click", (event) => {
+    if (roomMenu.hidden) return;
+    const target = event.target;
+    if (!(target instanceof Element) || !target.closest(".menu-wrap")) setMenuOpen(false);
+  });
+  tabbar.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const button = target.closest("button[data-tab]");
+    if (button) setTab(button.dataset.tab);
+  });
+  onboardingSteps.addEventListener("click", handleOnboardingClick);
+  roomNameEl.addEventListener("click", () => {
+    if (isOwner()) setRoomNameEditing(true);
+  });
+  taskGroups.addEventListener(
+    "toggle",
+    (event) => {
+      const details = event.target;
+      if (!(details instanceof HTMLElement) || details.dataset.taskFiles === undefined) return;
+      if (details.open) state.openTaskFiles.add(details.dataset.taskFiles);
+      else state.openTaskFiles.delete(details.dataset.taskFiles);
+    },
+    true,
+  );
+
   statusClear.addEventListener("click", () => {
     void handleStatusClear();
   });
@@ -4190,6 +4918,7 @@ function bindEvents() {
   }
   if (myFilesClear) {
     myFilesClear.addEventListener("click", () => {
+      myFilesInput.value = "";
       void saveMyFiles("", myFilesClear);
     });
   }
@@ -4378,6 +5107,12 @@ function bindEvents() {
     const target = event.target;
     if (!(target instanceof Element)) return;
 
+    const jumpRef = target.closest("button[data-jump-task]");
+    if (jumpRef) {
+      jumpToTask(jumpRef.dataset.jumpTask);
+      return;
+    }
+
     const branchBtn = target.closest("button[data-copy-branch]");
     if (branchBtn) {
       void copyToClipboard(branchBtn.dataset.copyBranch || "", branchBtn);
@@ -4435,10 +5170,12 @@ function bindEvents() {
     const priority = form.querySelector("select.task-edit-priority");
     const branch = form.querySelector("input.task-edit-branch");
     const files = form.querySelector("input.task-edit-files");
+    const blocked = form.querySelector("input.task-edit-blocked");
     state.taskEditDrafts.set(form.dataset.taskId, {
       priority: priority ? priority.value : "normal",
       branch: branch ? branch.value : "",
       files: files ? files.value : "",
+      blockedBy: blocked ? blocked.value : "",
     });
   });
   taskGroups.addEventListener("submit", (event) => {
@@ -4454,6 +5191,16 @@ function bindEvents() {
   membersList.addEventListener("click", (event) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
+    const statusEdit = target.closest("button[data-status-edit]");
+    if (statusEdit) {
+      startStatusEdit();
+      return;
+    }
+    const filesToggle = target.closest("button[data-files-toggle]");
+    if (filesToggle) {
+      toggleMemberFiles(filesToggle.dataset.filesToggle);
+      return;
+    }
     const button = target.closest("button[data-member-id]");
     if (!button) return;
     if (button.dataset.memberAction === "clear-files") {
@@ -4480,6 +5227,7 @@ function bindEvents() {
   });
   copyLinkButton.addEventListener("click", () => {
     void copyToClipboard(roomLink(), copyLinkButton);
+    showToast("Room link copied");
   });
   dialogCopyCode.addEventListener("click", () => {
     void copyToClipboard(state.code || "", dialogCopyCode);
@@ -4568,6 +5316,14 @@ function bindEvents() {
     if (state.inRoom && !roomView.hidden) connectButton.focus();
   });
 
+  if (catchupEl) catchupEl.addEventListener("click", handleCatchupClick);
+  if (catchupOpenButton) {
+    catchupOpenButton.addEventListener("click", () => {
+      const stored = readSeen(state.code);
+      void openCatchup(stored > 0 ? stored : Math.max(0, state.lastSeq - CATCHUP_FALLBACK_EVENTS));
+    });
+  }
+  window.addEventListener("pagehide", writeSeenNow);
   if (shortcutsButton) shortcutsButton.addEventListener("click", toggleShortcutsDialog);
   if (shortcutsClose) shortcutsClose.addEventListener("click", closeShortcutsDialog);
   if (shortcutsDialog) {
@@ -4576,7 +5332,7 @@ function bindEvents() {
     });
     shortcutsDialog.addEventListener("close", () => {
       if (shortcutsDialog.open) return;
-      if (state.inRoom && !roomView.hidden && shortcutsButton) shortcutsButton.focus();
+      if (state.inRoom && !roomView.hidden) menuToggle.focus();
     });
   }
 
@@ -4611,6 +5367,14 @@ function bindEvents() {
     if (event.key === "Escape") {
       if (mentionAc && !mentionAc.hidden) {
         closeMentionAc();
+      } else if (!roomMenu.hidden) {
+        setMenuOpen(false);
+        menuToggle.focus();
+      } else if (state.editingStatus) {
+        stopStatusEdit();
+      } else if (!taskForm.hidden && taskForm.contains(event.target)) {
+        setTaskFormOpen(false);
+        newTaskToggle.focus();
       } else if (roomNameForm && !roomNameForm.hidden) {
         setRoomNameEditing(false);
       } else if (!repoForm.hidden) {

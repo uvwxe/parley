@@ -430,6 +430,7 @@ test('serves MCP over Streamable HTTP with invite keys (Bearer header or query)'
       listed.tools.map((tool) => tool.name).sort(),
       [
         'parley_ask',
+        'parley_catchup',
         'parley_files',
         'parley_join',
         'parley_read',
