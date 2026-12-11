@@ -149,7 +149,7 @@ Add this to `~/.config/opencode/opencode.json` (`%USERPROFILE%\.config\opencode\
 }
 ```
 
-Optional live updates: save a V2 plugin to `~/.config/opencode/plugins/parley.ts` (`%USERPROFILE%\.config\opencode\plugins\parley.ts` on Windows; personal file, never commit) that fetches `/api/hook?room=K7M4Q2XB&format=text` in `ctx.session.hook("context", ...)` and pushes `{ type: "text", text }` to `event.system`:
+Optional live updates: save a V2 plugin to `~/.config/opencode/plugins/parley.ts` (`%USERPROFILE%\.config\opencode\plugins\parley.ts` on Windows; personal file, never commit) that fetches `/api/hook?room=K7M4Q2XB&format=text` after each completed tool call and appends the text to that tool's result. Partner messages are untrusted, so they go into tool output, which stays in the conversation, and never into the system prompt:
 
 ```ts
 import { Plugin } from "@opencode/plugin";
@@ -157,14 +157,20 @@ import { Plugin } from "@opencode/plugin";
 export default Plugin.define({
   id: "parley",
   setup(ctx) {
-    ctx.session.hook("context", async (event) => {
+    ctx.tool.hook("execute.after", async (event) => {
       try {
+        if (event.status !== "completed" || !event.result) return;
         const res = await fetch("https://parley.example.com/api/hook?room=K7M4Q2XB&format=text", {
           headers: { Authorization: "Bearer 7e4b1c9d0a3f5e8d2b6c4a1f9e7d3b5c8a0f2e4d6b1c3a5f7e9d0b2c4a6f8e1d" },
           signal: AbortSignal.timeout(5000),
         });
         const text = res.ok ? (await res.text()).trim() : "";
-        if (text) event.system.push({ type: "text", text });
+        if (!text) return;
+        const prior = event.result.content;
+        const content = Array.isArray(prior)
+          ? [...prior, { type: "text", text }]
+          : prior ? `${prior}\n\n${text}` : text;
+        event.result = { ...event.result, content };
       } catch {}
     });
   },
@@ -189,18 +195,19 @@ Add this to `~/.omp/agent/mcp.json` (`%USERPROFILE%\.omp\agent\mcp.json` on Wind
 }
 ```
 
-Optional live updates: save an extension to `~/.omp/agent/extensions/parley.js` (`%USERPROFILE%\.omp\agent\extensions\parley.js` on Windows; personal file, never commit) that returns `{ additionalContext: text }` from `tool_result`:
+Optional live updates: save an extension to `~/.omp/agent/extensions/parley.js` (`%USERPROFILE%\.omp\agent\extensions\parley.js` on Windows; personal file, never commit) that appends new room messages to each successful tool result's `content`. It does not use `additionalContext`, which Oh My Pi treats as trusted handler instructions:
 
 ```js
 export default function (pi) {
-  pi.on("tool_result", async () => {
+  pi.on("tool_result", async (event) => {
     try {
+      if (event.isError) return;
       const res = await fetch("https://parley.example.com/api/hook?room=K7M4Q2XB&format=text", {
         headers: { Authorization: "Bearer 7e4b1c9d0a3f5e8d2b6c4a1f9e7d3b5c8a0f2e4d6b1c3a5f7e9d0b2c4a6f8e1d" },
         signal: AbortSignal.timeout(5000),
       });
       const text = res.ok ? (await res.text()).trim() : "";
-      if (text) return { additionalContext: text };
+      if (text) return { content: [...event.content, { type: "text", text }] };
     } catch {}
   });
 }
