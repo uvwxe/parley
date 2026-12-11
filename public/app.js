@@ -118,6 +118,10 @@ const snippetGenericHooksSub = document.getElementById("snippet-generic-hooks-su
 const snippetGenericHooksNote = document.getElementById("snippet-generic-hooks-note");
 const snippetGenericHooksPre = document.getElementById("snippet-generic-hooks-pre");
 const snippetGenericHooks = document.getElementById("snippet-generic-hooks");
+const snippetGenericHooksAltSub = document.getElementById("snippet-generic-hooks-alt-sub");
+const snippetGenericHooksAltNote = document.getElementById("snippet-generic-hooks-alt-note");
+const snippetGenericHooksAltPre = document.getElementById("snippet-generic-hooks-alt-pre");
+const snippetGenericHooksAlt = document.getElementById("snippet-generic-hooks-alt");
 const snippetClaude = document.getElementById("snippet-claude");
 const snippetCodexToml = document.getElementById("snippet-codex-toml");
 const snippetClaudeHooks = document.getElementById("snippet-claude-hooks");
@@ -136,6 +140,7 @@ const copyAgentHeaderButton = document.getElementById("copy-agent-header");
 const copyAgentHookButton = document.getElementById("copy-agent-hook");
 const copyGenericMcpButton = document.getElementById("copy-generic-mcp");
 const copyGenericHooksButton = document.getElementById("copy-generic-hooks");
+const copyGenericHooksAltButton = document.getElementById("copy-generic-hooks-alt");
 const dialogTell = document.getElementById("dialog-tell");
 const dialogTellText = document.getElementById("dialog-tell-text");
 const copyTellButton = document.getElementById("copy-tell");
@@ -342,35 +347,38 @@ const SEAT_CLIENTS = {
         2,
       );
     },
+    // format=cline ignores the event, so one script is saved under both hook names.
     hooksNote: [
-      { strong: "Optional live updates." },
-      " Personal hook scripts — never commit. macOS/Linux: save extensionless ",
+      { strong: "Optional live updates — macOS / Linux." },
+      " Save this script as both ",
       { code: "~/Documents/Cline/Hooks/UserPromptSubmit" },
       " and ",
-      { code: "PostToolUse" },
-      " (",
+      { code: "~/Documents/Cline/Hooks/PostToolUse" },
+      " (no extension), then ",
       { code: "chmod +x" },
-      "). Windows (VS Code ignores extensionless hooks): save ",
+      " both. Personal files — never commit.",
+    ],
+    hooksSnippet(key) {
+      const url = hookEndpointUrl({ format: "cline" });
+      return [
+        `#!/bin/sh`,
+        `out=$(curl -s -m 5 -H "Authorization: Bearer ${key}" "${url}")`,
+        `if [ -n "$out" ]; then printf '%s\\n' "$out"; else printf '{"cancel":false}\\n'; fi`,
+      ].join("\n");
+    },
+    hooksAltNote: [
+      { strong: "Windows." },
+      " Save this script as both ",
       { code: "%USERPROFILE%\\Documents\\Cline\\Hooks\\UserPromptSubmit.ps1" },
       " and ",
       { code: "PostToolUse.ps1" },
-      ".",
+      " (Cline on Windows only runs .ps1 hooks). Personal files — never commit.",
     ],
-    hooksSnippet(key) {
-      const promptUrl = hookEndpointUrl({ event: "UserPromptSubmit", format: "cline" });
-      const toolUrl = hookEndpointUrl({ event: "PostToolUse", format: "cline" });
+    hooksAltSnippet(key) {
+      const url = hookEndpointUrl({ format: "cline" });
       return [
-        `#!/usr/bin/env sh`,
-        `# macOS / Linux: ~/Documents/Cline/Hooks/UserPromptSubmit (chmod +x)`,
-        `out=$(curl -s -m 5 -H "Authorization: Bearer ${key}" "${promptUrl}")`,
-        `if [ -n "$out" ]; then printf '%s\\n' "$out"; else printf '{"cancel":false}\\n'; fi`,
-        `# For ~/Documents/Cline/Hooks/PostToolUse, replace URL with:`,
-        `# ${toolUrl}`,
-        ``,
-        `# Windows PowerShell: %USERPROFILE%\\Documents\\Cline\\Hooks\\UserPromptSubmit.ps1`,
-        `$out = curl.exe -s -m 5 -H "Authorization: Bearer ${key}" "${promptUrl}"`,
+        `$out = curl.exe -s -m 5 -H "Authorization: Bearer ${key}" "${url}"`,
         `if ($out) { Write-Output $out } else { Write-Output '{"cancel":false}' }`,
-        `# For PostToolUse.ps1, replace URL with: ${toolUrl}`,
       ].join("\n");
     },
   },
@@ -1210,6 +1218,10 @@ function clearGenericSnippets() {
   if (snippetGenericHooksPre) snippetGenericHooksPre.hidden = true;
   if (snippetGenericHooksNote) snippetGenericHooksNote.replaceChildren();
   if (snippetGenericHooks) snippetGenericHooks.textContent = "";
+  if (snippetGenericHooksAltSub) snippetGenericHooksAltSub.hidden = true;
+  if (snippetGenericHooksAltPre) snippetGenericHooksAltPre.hidden = true;
+  if (snippetGenericHooksAltNote) snippetGenericHooksAltNote.replaceChildren();
+  if (snippetGenericHooksAlt) snippetGenericHooksAlt.textContent = "";
 }
 
 function clearSetupSnippets() {
@@ -1386,6 +1398,22 @@ function updateSetup() {
     } else {
       if (snippetGenericHooksNote) snippetGenericHooksNote.replaceChildren();
       if (snippetGenericHooks) snippetGenericHooks.textContent = "";
+    }
+    const hasAltHooks = Boolean(spec.hooksAltSnippet);
+    if (snippetGenericHooksAltSub) snippetGenericHooksAltSub.hidden = !hasAltHooks;
+    if (snippetGenericHooksAltPre) snippetGenericHooksAltPre.hidden = !hasAltHooks;
+    if (hasAltHooks) {
+      if (copyGenericHooksAltButton) {
+        copyGenericHooksAltButton.setAttribute("aria-label", `Copy ${spec.label} Windows live updates script`);
+      }
+      if (snippetGenericHooksAltNote) {
+        const altParts = typeof spec.hooksAltNote === "function" ? spec.hooksAltNote(seat.key) : spec.hooksAltNote;
+        renderNoteParts(snippetGenericHooksAltNote, altParts);
+      }
+      if (snippetGenericHooksAlt) snippetGenericHooksAlt.textContent = spec.hooksAltSnippet(seat.key);
+    } else {
+      if (snippetGenericHooksAltNote) snippetGenericHooksAltNote.replaceChildren();
+      if (snippetGenericHooksAlt) snippetGenericHooksAlt.textContent = "";
     }
   } else {
     clearGenericSnippets();
@@ -5667,6 +5695,11 @@ function bindEvents() {
   if (copyGenericHooksButton) {
     copyGenericHooksButton.addEventListener("click", () => {
       void copyToClipboard(snippetGenericHooks.textContent, copyGenericHooksButton);
+    });
+  }
+  if (copyGenericHooksAltButton) {
+    copyGenericHooksAltButton.addEventListener("click", () => {
+      void copyToClipboard(snippetGenericHooksAlt.textContent, copyGenericHooksAltButton);
     });
   }
   copyTellButton.addEventListener("click", () => {

@@ -239,23 +239,23 @@ Cline provides file-based script hooks for both VS Code and CLI/SDK (plus `Agent
 - **Windows VS Code `.ps1` requirement:** In the Cline VS Code extension on Windows (`win32`), `findWindowsHook` **ignores extensionless files** and **only discovers `<HookName>.ps1`** (`UserPromptSubmit.ps1`, `PostToolUse.ps1`), executed via `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <scriptPath>`. On macOS/Linux, `findUnixHook` requires extensionless `<HookName>` files with `+x` permission (`chmod +x`). *(CLI/SDK accepts `""`, `.sh`, `.bash`, `.zsh`, `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.py`, and `.ps1`.)*
 - **Parley hook scripts (`format=cline`):** `GET /api/hook?room=K7M4Q2XB&event=UserPromptSubmit&format=cline` returns `{ cancel: false, contextModification, errorMessage: "" }` when new events exist, or an empty 200 when there is no news (so the script outputs `{"cancel":false}` when `curl` returns nothing):
 
-macOS / Linux (`~/Documents/Cline/Hooks/UserPromptSubmit` and `PostToolUse`, `chmod +x`):
+macOS / Linux (save the same script as both `~/Documents/Cline/Hooks/UserPromptSubmit` and `PostToolUse`, `chmod +x`):
 
 ```sh
 #!/bin/sh
-out=$(curl -s -m 5 -H "Authorization: Bearer YOUR_PARLEY_KEY" "https://parley.example.com/api/hook?room=K7M4Q2XB&event=UserPromptSubmit&format=cline")
+out=$(curl -s -m 5 -H "Authorization: Bearer YOUR_PARLEY_KEY" "https://parley.example.com/api/hook?room=K7M4Q2XB&format=cline")
 if [ -n "$out" ]; then printf '%s\n' "$out"; else printf '{"cancel":false}\n'; fi
 ```
 
-Windows (`%USERPROFILE%\Documents\Cline\Hooks\UserPromptSubmit.ps1` and `PostToolUse.ps1`):
+Windows (save the same script as both `%USERPROFILE%\Documents\Cline\Hooks\UserPromptSubmit.ps1` and `PostToolUse.ps1`):
 
 ```powershell
-$out = curl.exe -s -m 5 -H "Authorization: Bearer YOUR_PARLEY_KEY" "https://parley.example.com/api/hook?room=K7M4Q2XB&event=UserPromptSubmit&format=cline"
+$out = curl.exe -s -m 5 -H "Authorization: Bearer YOUR_PARLEY_KEY" "https://parley.example.com/api/hook?room=K7M4Q2XB&format=cline"
 if ($out) { $out } else { '{"cancel":false}' }
 ```
 
 *(Use `event=PostToolUse` in the `PostToolUse` / `PostToolUse.ps1` hook.)*
-
+*(`format=cline` ignores the event, so both hooks use the same script.)*
 - **SDK/CLI Plugins (`AgentPlugin`, CLI/SDK/Kanban only):** `~/.cline/plugins/` or `.cline/plugins/`, or `cline plugin install <source>`, exposing `beforeRun`, `beforeModel`, `beforeTool`, and `afterTool`.
 
 ### Official References

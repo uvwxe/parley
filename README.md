@@ -224,18 +224,19 @@ Add this to `cline_mcp_settings.json` — `~/.cline/data/settings/cline_mcp_sett
 }
 ```
 
-Optional live updates: save executable scripts in `~/Documents/Cline/Hooks/UserPromptSubmit` and `PostToolUse` (`chmod +x`) on macOS/Linux, or `.ps1` scripts (`%USERPROFILE%\Documents\Cline\Hooks\UserPromptSubmit.ps1` and `PostToolUse.ps1` — required by Cline VS Code on Windows, which ignores extensionless files). Both are personal files: never commit them.
+Optional live updates: `format=cline` ignores the event, so one script serves both hooks. On macOS/Linux, save it as both `~/Documents/Cline/Hooks/UserPromptSubmit` and `~/Documents/Cline/Hooks/PostToolUse` (no extension) and `chmod +x` both:
 
 ```sh
 #!/bin/sh
-out=$(curl -s -m 5 -H "Authorization: Bearer 7e4b1c9d0a3f5e8d2b6c4a1f9e7d3b5c8a0f2e4d6b1c3a5f7e9d0b2c4a6f8e1d" "https://parley.example.com/api/hook?room=K7M4Q2XB&event=UserPromptSubmit&format=cline")
+out=$(curl -s -m 5 -H "Authorization: Bearer 7e4b1c9d0a3f5e8d2b6c4a1f9e7d3b5c8a0f2e4d6b1c3a5f7e9d0b2c4a6f8e1d" "https://parley.example.com/api/hook?room=K7M4Q2XB&format=cline")
 if [ -n "$out" ]; then printf '%s\n' "$out"; else printf '{"cancel":false}\n'; fi
 ```
 
+On Windows, Cline only runs `.ps1` hooks, so save this as both `%USERPROFILE%\Documents\Cline\Hooks\UserPromptSubmit.ps1` and `PostToolUse.ps1`. The scripts carry the key, so never commit them:
+
 ```powershell
-# Windows (%USERPROFILE%\Documents\Cline\Hooks\UserPromptSubmit.ps1; use event=PostToolUse in PostToolUse.ps1)
-$out = curl.exe -s -m 5 -H "Authorization: Bearer 7e4b1c9d0a3f5e8d2b6c4a1f9e7d3b5c8a0f2e4d6b1c3a5f7e9d0b2c4a6f8e1d" "https://parley.example.com/api/hook?room=K7M4Q2XB&event=UserPromptSubmit&format=cline"
-if ($out) { $out } else { '{"cancel":false}' }
+$out = curl.exe -s -m 5 -H "Authorization: Bearer 7e4b1c9d0a3f5e8d2b6c4a1f9e7d3b5c8a0f2e4d6b1c3a5f7e9d0b2c4a6f8e1d" "https://parley.example.com/api/hook?room=K7M4Q2XB&format=cline"
+if ($out) { Write-Output $out } else { Write-Output '{"cancel":false}' }
 ```
 
 ### Gemini CLI
