@@ -445,6 +445,22 @@ function parseRooms(raw) {
   }
 }
 
+function isSameBlockedBySet(current, incoming) {
+  const curSet = new Set(Array.isArray(current) ? current : []);
+  const raw = incoming === null ? [] : incoming;
+  if (!Array.isArray(raw)) return false;
+  const nextSet = new Set();
+  for (const dep of raw) {
+    if (!Number.isInteger(dep) || dep <= 0 || nextSet.has(dep)) return false;
+    nextSet.add(dep);
+  }
+  if (nextSet.size !== curSet.size) return false;
+  for (const dep of curSet) {
+    if (!nextSet.has(dep)) return false;
+  }
+  return true;
+}
+
 export class Store {
   constructor({ dataFile, limits = {} } = {}) {
     this.dataFile =
@@ -1817,7 +1833,9 @@ export class Store {
       eventAction = 'reopened';
     }
 
-    if (blockedBy !== undefined && task.createdBy !== member.id && !isAdmin(member)) {
+    const blockedByChanged =
+      blockedBy !== undefined && !isSameBlockedBySet(task.blockedBy, blockedBy);
+    if (blockedByChanged && task.createdBy !== member.id && !isAdmin(member)) {
       throw new ApiError(403, 'forbidden');
     }
 
@@ -1826,7 +1844,12 @@ export class Store {
       throw new ApiError(403, 'not_owner');
     }
 
-    if (blockedBy !== undefined) nextBlockedBy = this.cleanBlockedBy(room, task.id, blockedBy);
+    if (
+      blockedBy !== undefined &&
+      (blockedByChanged || task.createdBy === member.id || isAdmin(member))
+    ) {
+      nextBlockedBy = this.cleanBlockedBy(room, task.id, blockedBy);
+    }
 
     if (action === 'claim' || action === 'done') {
       const blockers = this.openBlockers(room, { ...task, blockedBy: nextBlockedBy });

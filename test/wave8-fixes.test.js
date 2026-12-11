@@ -361,10 +361,11 @@ test('non-creator non-admin cannot change blockedBy on update or claim; creator,
   const botB = inviteAgent(store, code, owner.token, 'botB');
 
   const dep = store.createTask(code, owner.token, { title: 'Dep' });
-  const ownerTask = store.createTask(code, owner.token, { title: 'Owner created' });
+  const ownerTask = store.createTask(code, owner.token, { title: 'Owner created', blockedBy: [dep.id] });
   const botATask = store.createTask(code, botA.token, { title: 'BotA created' });
+  const botATaskBlocked = store.createTask(code, botA.token, { title: 'BotA blocked', blockedBy: [dep.id] });
 
-  // Non-creator non-admin blocked even for blockedBy: [] on an unclaimed task
+  // Non-creator non-admin blocked when changing blockedBy (clearing to [], adding, or probing invalid IDs)
   assert.throws(
     () => store.taskAction(code, botA.token, ownerTask.id, { action: 'update', blockedBy: [] }),
     isApiError(403, 'forbidden'),
@@ -378,12 +379,17 @@ test('non-creator non-admin cannot change blockedBy on update or claim; creator,
     isApiError(403, 'forbidden'),
   );
   assert.throws(
-    () => store.taskAction(code, botB.token, botATask.id, { action: 'claim', blockedBy: [] }),
+    () => store.taskAction(code, botB.token, botATaskBlocked.id, { action: 'claim', blockedBy: [] }),
+    isApiError(403, 'forbidden'),
+  );
+  assert.throws(
+    () => store.taskAction(code, botB.token, botATask.id, { action: 'update', blockedBy: [999] }),
     isApiError(403, 'forbidden'),
   );
   assert.equal(store.room(code).tasks.find((x) => x.id === ownerTask.id).status, 'open');
-  assert.deepEqual(store.room(code).tasks.find((x) => x.id === ownerTask.id).blockedBy, []);
+  assert.deepEqual(store.room(code).tasks.find((x) => x.id === ownerTask.id).blockedBy, [dep.id]);
   assert.deepEqual(store.room(code).tasks.find((x) => x.id === botATask.id).blockedBy, []);
+  assert.deepEqual(store.room(code).tasks.find((x) => x.id === botATaskBlocked.id).blockedBy, [dep.id]);
 
   // Task creator succeeds
   const updCreator = store.taskAction(code, botA.token, botATask.id, { action: 'update', blockedBy: [dep.id] });
@@ -493,4 +499,80 @@ test('nits: per-room lastSeen save throttle marks two rooms dirty independently'
   store.auth(b.code, b.owner.token);
   store.flush();
   assert.equal(store.serializeCount, baseline + 2);
+});
+
+// --- 10. Follow-ups: set-equal blockedBy & README done-while-blocked note ----
+
+test('REST: non-creator update allows unchanged blockedBy set (any order) and rejects changed lists with 403 before cleanBlockedBy', async (t) => {
+  const base = await startRelay(t);
+  const api = async (p, { method = 'GET', token, body } = {}) => {
+    const r = await fetch(base + p, {
+      method,
+      headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), 'content-type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: r.status, json: await r.json() };
+  };
+
+  const created = (await api('/api/rooms', { method: 'POST', body: { name: 'SetEq' } })).json;
+  const owner = (await api(`/api/rooms/${created.code}/join`, {
+    method: 'POST',
+    body: { name: 'owner', kind: 'human', token: created.ownerKey },
+  })).json;
+  const inv = (await api(`/api/rooms/${created.code}/invites`, {
+    method: 'POST',
+    token: owner.token,
+    body: { name: 'bot', client: 'codex' },
+  })).json;
+  const bot = (await api(`/api/rooms/${created.code}/join`, {
+    method: 'POST',
+    body: { name: 'bot', kind: 'agent', token: inv.key },
+  })).json;
+
+  const d1 = (await api(`/api/rooms/${created.code}/tasks`, { method: 'POST', token: owner.token, body: { title: 'D1' } })).json.task;
+  const d2 = (await api(`/api/rooms/${created.code}/tasks`, { method: 'POST', token: owner.token, body: { title: 'D2' } })).json.task;
+  const target = (await api(`/api/rooms/${created.code}/tasks`, {
+    method: 'POST',
+    token: owner.token,
+    body: { title: 'Target', blockedBy: [d1.id, d2.id] },
+  })).json.task;
+
+  // Unchanged list in the same order -> 200
+  const sameOrder = await api(`/api/rooms/${created.code}/tasks/${target.id}`, {
+    method: 'POST',
+    token: bot.token,
+    body: { action: 'update', priority: 'high', blockedBy: [d1.id, d2.id] },
+  });
+  assert.equal(sameOrder.status, 200);
+  assert.equal(sameOrder.json.task.priority, 'high');
+  assert.deepEqual(sameOrder.json.task.blockedBy, [d1.id, d2.id]);
+
+  // Unchanged list in a different order -> 200 (keeps stored order)
+  const diffOrder = await api(`/api/rooms/${created.code}/tasks/${target.id}`, {
+    method: 'POST',
+    token: bot.token,
+    body: { action: 'update', priority: 'urgent', blockedBy: [d2.id, d1.id] },
+  });
+  assert.equal(diffOrder.status, 200);
+  assert.equal(diffOrder.json.task.priority, 'urgent');
+  assert.deepEqual(diffOrder.json.task.blockedBy, [d1.id, d2.id]);
+
+  // Changed lists from a non-creator -> 403 forbidden (before cleanBlockedBy)
+  for (const bad of [[d1.id], [], [d1.id, d2.id, 999], [d1.id, d1.id, d2.id]]) {
+    const res = await api(`/api/rooms/${created.code}/tasks/${target.id}`, {
+      method: 'POST',
+      token: bot.token,
+      body: { action: 'update', blockedBy: bad },
+    });
+    assert.equal(res.status, 403, `expected 403 for ${JSON.stringify(bad)}`);
+    assert.equal(res.json.error, 'forbidden');
+  }
+});
+
+test('README documents done-while-blocked rule for already-claimed tasks', () => {
+  const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const section = readme.slice(readme.indexOf('## Task dependencies & stale claims'));
+  assert.match(section, /already claimed/i);
+  assert.match(section, /cannot mark it `done`/i);
+  assert.match(section, /`block` or `release`/i);
 });
