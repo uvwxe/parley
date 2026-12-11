@@ -195,9 +195,9 @@ test('bridge.ensure makes only ONE /me request when resume sees pending', async 
   assert.equal(meRequests.length, 1);
 });
 
-test('createMcpServer exposes version 1.0.0 and tightens parley_task id schema', () => {
+test('createMcpServer exposes version 1.1.0 and tightens parley_task id schema', () => {
   const server = createMcpServer({});
-  assert.equal(server.server._serverInfo.version, '1.0.0');
+  assert.equal(server.server._serverInfo.version, '1.1.0');
 
   const schema = server._registeredTools.parley_task.inputSchema;
   assert.equal(schema.safeParse({ id: 1, action: 'claim' }).success, true);

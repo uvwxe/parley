@@ -61,6 +61,7 @@ test('digest summarizes events, defaults since to the cursor, and does not move 
   store.taskAction(code, bot.token, id, { action: 'done', branch: 'parley/1-build' });
   const dec = store.createDecision(code, bot.token, { question: 'Use JWT?', options: ['yes', 'no'] });
   store.resolveDecision(code, owner.token, dec.decision?.id ?? dec.id, { choice: 'yes' });
+  store.createDecision(code, bot.token, { question: 'Ship now?', options: ['yes', 'no'] });
 
   const d = store.digest(code, bot.token);
   assert.equal(d.since, base);
@@ -71,7 +72,7 @@ test('digest summarizes events, defaults since to the cursor, and does not move 
   assert.deepEqual(d.tasks.created.map((x) => x.title), ['Build it']);
   assert.equal(d.tasks.claimed[0].owner, 'bot');
   assert.equal(d.tasks.done[0].branch, 'parley/1-build');
-  assert.equal(d.decisions.opened[0].question, 'Use JWT?');
+  assert.deepEqual(d.decisions.opened.map((x) => x.question), ['Ship now?']);
   assert.equal(d.decisions.resolved[0].choice, 'yes');
   assert.equal(d.truncated, undefined);
   assert.equal(member.readSeq, base, 'digest does not advance the cursor');

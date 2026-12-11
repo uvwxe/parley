@@ -617,24 +617,26 @@ class Bridge {
     const more = (group, key) => (group?.more?.[key] ? ` (+${group.more[key]} more)` : '');
     const lines = [`Catch-up since seq ${d.since} (room is at seq ${d.lastSeq}).`];
     if (d.truncated) lines.push('Older events were trimmed; this summary is incomplete.');
-    const authors = (d.messages?.byAuthor ?? []).map((a) => `${a.name ?? a.id} ${a.count}`).join(', ');
-    lines.push(`Messages: ${d.messages?.total ?? 0}${authors ? ` (${authors})` : ''}`);
+    const authors = (d.messages?.byAuthor ?? []).map((a) => `${oneLine(a.name ?? a.id)} ${a.count}`).join(', ');
+    const authorMore = d.messages?.more ? `, +${d.messages.more} more` : '';
+    lines.push(`Messages: ${d.messages?.total ?? 0}${authors ? ` (${authors}${authorMore})` : ''}`);
     if (d.mentionsOfYou) lines.push(`Mentions of you: ${d.mentionsOfYou}`);
     const t = d.tasks ?? {};
     const taskLine = (label, key, fmt) => {
       if (t[key]?.length) lines.push(`Tasks ${label}: ${t[key].map(fmt).join('; ')}${more(t, key)}`);
     };
-    taskLine('created', 'created', (x) => `#${x.id} ${x.title}`);
-    taskLine('claimed', 'claimed', (x) => `#${x.id} ${x.title} (${x.owner})`);
-    taskLine('done', 'done', (x) => `#${x.id} ${x.title} (${x.owner}${x.branch ? `, branch ${x.branch}` : ''})`);
-    taskLine('reopened', 'reopened', (x) => `#${x.id} ${x.title}`);
-    taskLine('blocked', 'blocked', (x) => `#${x.id} ${x.title} (${x.owner})`);
+    taskLine('created', 'created', (x) => `#${x.id} ${oneLine(x.title)}`);
+    taskLine('claimed', 'claimed', (x) => `#${x.id} ${oneLine(x.title)} (${oneLine(x.owner)})`);
+    taskLine('done', 'done', (x) => `#${x.id} ${oneLine(x.title)} (${oneLine(x.owner)}${x.branch ? `, branch ${oneLine(x.branch)}` : ''})`);
+    taskLine('reopened', 'reopened', (x) => `#${x.id} ${oneLine(x.title)}`);
+    taskLine('blocked', 'blocked', (x) => `#${x.id} ${oneLine(x.title)} (${oneLine(x.owner)})`);
     const dec = d.decisions ?? {};
-    if (dec.opened?.length) lines.push(`Decisions opened: ${dec.opened.map((x) => `#${x.id} ${x.question}`).join('; ')}${more(dec, 'opened')}`);
-    if (dec.resolved?.length) lines.push(`Decisions resolved: ${dec.resolved.map((x) => `#${x.id} ${x.question} -> ${x.choice}`).join('; ')}${more(dec, 'resolved')}`);
+    if (dec.opened?.length) lines.push(`Decisions opened: ${dec.opened.map((x) => `#${x.id} ${oneLine(x.question)}`).join('; ')}${more(dec, 'opened')}`);
+    if (dec.resolved?.length) lines.push(`Decisions resolved: ${dec.resolved.map((x) => `#${x.id} ${oneLine(x.question)} -> ${oneLine(x.choice)}`).join('; ')}${more(dec, 'resolved')}`);
+    if (dec.cancelled?.length) lines.push(`Decisions cancelled: ${dec.cancelled.map((x) => `#${x.id} ${oneLine(x.question)}`).join('; ')}${more(dec, 'cancelled')}`);
     const m = d.members ?? {};
-    if (m.joined?.length) lines.push(`Joined: ${m.joined.join(', ')}${more(m, 'joined')}`);
-    if (m.left?.length) lines.push(`Left: ${m.left.join(', ')}${more(m, 'left')}`);
+    if (m.joined?.length) lines.push(`Joined: ${m.joined.map(oneLine).join(', ')}${more(m, 'joined')}`);
+    if (m.left?.length) lines.push(`Left: ${m.left.map(oneLine).join(', ')}${more(m, 'left')}`);
     return wrapUntrusted(lines.join('\n'));
   }
 
@@ -783,8 +785,11 @@ class Bridge {
       if (error instanceof RelayError && error.status === 409 && error.data?.error === 'blocked_by_open_tasks') {
         const ids = (Array.isArray(error.data.blockers) ? error.data.blockers : []).filter((n) => Number.isInteger(n));
         throw new Error(
-          `Task #${id} is blocked by open tasks: ${ids.map((n) => `#${n}`).join(', ') || 'unknown'}. Wait for them to be done (or pick another task) before claiming it.`,
+          `Task #${id} is blocked by open tasks: ${ids.map((n) => `#${n}`).join(', ') || 'unknown'}. Wait for them to be done (or pick another task) before ${action === 'done' ? 'finishing' : 'claiming'} it.`,
         );
+      }
+      if (error instanceof RelayError && error.status === 403 && error.data?.error === 'forbidden' && blockedBy !== undefined) {
+        throw new Error('Only the task creator or a human admin can change blocked_by.');
       }
       if (error instanceof RelayError && error.status === 409 && error.data?.error === 'already_claimed') {
         const ownerId = error.data.task?.owner;
@@ -990,7 +995,7 @@ function registerTools(server, bridge) {
 
 export function createMcpServer(bridge) {
   const server = new McpServer(
-    { name: 'parley', version: '1.0.0' },
+    { name: 'parley', version: '1.1.0' },
     { instructions: INSTRUCTIONS },
   );
   registerTools(server, bridge);

@@ -294,7 +294,7 @@ function cleanLoadedTask(raw) {
     ? task.notes.filter((entry) => entry && typeof entry === 'object' && typeof entry.text === 'string')
     : [];
   const blockedBy = Array.isArray(task.blockedBy)
-    ? [...new Set(task.blockedBy.filter((value) => Number.isInteger(value)))].slice(0, MAX_BLOCKED_BY)
+    ? [...new Set(task.blockedBy.filter((value) => Number.isInteger(value) && value > 0 && value !== task.id))].slice(0, MAX_BLOCKED_BY)
     : [];
   return { ...task, priority, branch, files, notes, blockedBy };
 }
@@ -466,7 +466,7 @@ export class Store {
     this.knockKey = crypto.randomBytes(32);
     this.waiters = new Map();
     this.timer = null;
-    this.lastSeenSavedAt = Date.now();
+    this.lastSeenSavedAt = new WeakMap();
     this.persistedBytes = 0;
     this.eventBytes = new WeakMap();
     // Per-room serialized JSON; a room is re-stringified only after markDirty(room).
@@ -798,12 +798,20 @@ export class Store {
     if (!Array.isArray(raw) || raw.length > MAX_BLOCKED_BY) {
       throw new ApiError(400, 'invalid_dependency');
     }
+    const nextId = Math.max(
+      Number.isFinite(room.nextTaskId) ? room.nextTaskId : 1,
+      room.tasks.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0) + 1,
+    );
     const seen = new Set();
     for (const dep of raw) {
-      if (!Number.isInteger(dep) || dep === selfId || seen.has(dep)) {
+      if (!Number.isInteger(dep) || dep <= 0 || dep === selfId || seen.has(dep)) {
         throw new ApiError(400, 'invalid_dependency');
       }
-      if (!room.tasks.some((item) => item.id === dep)) throw new ApiError(400, 'invalid_dependency');
+      if (!room.tasks.some((item) => item.id === dep)) {
+        // Retired or trimmed tasks no longer exist; drop them instead of breaking edits.
+        if (dep < nextId) continue;
+        throw new ApiError(400, 'invalid_dependency');
+      }
       seen.add(dep);
     }
     // A cycle exists if any dependency can reach selfId through blockedBy links.
@@ -865,6 +873,7 @@ export class Store {
     };
     const created = { code, name: room.name, repo: room.repo, ownerKey };
     this.rooms.set(code, room);
+    this.lastSeenSavedAt.set(room, Date.now());
     this.save(room);
     return created;
   }
@@ -1029,7 +1038,7 @@ export class Store {
       lastSeq: room.seq,
       messages: { total: 0, byAuthor: [] },
       tasks: { created: [], claimed: [], done: [], reopened: [], blocked: [] },
-      decisions: { opened: [], resolved: [] },
+      decisions: { opened: [], resolved: [], cancelled: [] },
       members: { joined: [], left: [] },
       mentionsOfYou: 0,
     };
@@ -1038,6 +1047,8 @@ export class Store {
     const nameOf = (id) => room.members.find((m) => m.id === id)?.name ?? id ?? null;
     const authors = new Map();
     const more = {};
+    const openedDecisions = [];
+    const closedDecisionIds = new Set();
     const lists = {
       tasks: out.tasks,
       decisions: out.decisions,
@@ -1074,15 +1085,22 @@ export class Store {
         else if (event.action === 'blocked') push('tasks', 'blocked', { id: t.id, title: t.title, owner });
       } else if (event.type === 'decision' && event.decision) {
         const d = event.decision;
-        if (event.action === 'opened') push('decisions', 'opened', { id: d.id, question: d.question });
+        if (event.action === 'opened') openedDecisions.push({ id: d.id, question: d.question });
         else if (event.action === 'resolved') {
+          closedDecisionIds.add(d.id);
           push('decisions', 'resolved', { id: d.id, question: d.question, choice: d.choice });
+        } else if (event.action === 'cancelled') {
+          closedDecisionIds.add(d.id);
+          push('decisions', 'cancelled', { id: d.id, question: d.question });
         }
       } else if (event.type === 'join' && event.member?.name) {
         push('members', 'joined', event.member.name);
       } else if (event.type === 'leave' && event.member?.name) {
         push('members', 'left', event.member.name);
       }
+    }
+    for (const item of openedDecisions) {
+      if (!closedDecisionIds.has(item.id)) push('decisions', 'opened', item);
     }
     out.messages.byAuthor = [...authors.values()].sort((a, b) => b.count - a.count);
     const authorMore = Math.max(0, out.messages.byAuthor.length - DIGEST_CAP);
@@ -1111,8 +1129,9 @@ export class Store {
     const nowMs = Date.now();
     member.lastSeen = new Date(nowMs).toISOString();
     // lastSeen alone is not worth a disk write on every request.
-    if (nowMs - this.lastSeenSavedAt >= LAST_SEEN_SAVE_MS) {
-      this.lastSeenSavedAt = nowMs;
+    const lastSaved = this.lastSeenSavedAt.get(room) ?? 0;
+    if (nowMs - lastSaved >= LAST_SEEN_SAVE_MS) {
+      this.lastSeenSavedAt.set(room, nowMs);
       this.save(room);
     }
     return { room, member };
@@ -1755,7 +1774,6 @@ export class Store {
     let nextFiles = Array.isArray(task.files) ? task.files : [];
     if (files !== undefined) nextFiles = cleanFilesList(files);
     let nextBlockedBy = Array.isArray(task.blockedBy) ? task.blockedBy : [];
-    if (blockedBy !== undefined) nextBlockedBy = this.cleanBlockedBy(room, task.id, blockedBy);
     const metadataChanged =
       priority !== undefined ||
       branch !== undefined ||
@@ -1768,13 +1786,6 @@ export class Store {
     if (action === 'claim') {
       if (task.status !== 'open' && task.status !== 'blocked') {
         throw new ApiError(409, 'already_claimed', { task: this.publicTask(room, task) });
-      }
-      const blockers = this.openBlockers(room, task);
-      if (blockers.length) {
-        throw new ApiError(409, 'blocked_by_open_tasks', {
-          task: this.publicTask(room, task),
-          blockers,
-        });
       }
       nextStatus = 'claimed';
       nextOwner = member.id;
@@ -1806,9 +1817,25 @@ export class Store {
       eventAction = 'reopened';
     }
 
+    if (blockedBy !== undefined && task.createdBy !== member.id && !isAdmin(member)) {
+      throw new ApiError(403, 'forbidden');
+    }
+
     // Metadata permission runs after the action checks so a lost claim race answers 409, not 403.
     if (metadataChanged && task.owner && task.owner !== member.id && !isAdmin(member)) {
       throw new ApiError(403, 'not_owner');
+    }
+
+    if (blockedBy !== undefined) nextBlockedBy = this.cleanBlockedBy(room, task.id, blockedBy);
+
+    if (action === 'claim' || action === 'done') {
+      const blockers = this.openBlockers(room, { ...task, blockedBy: nextBlockedBy });
+      if (blockers.length) {
+        throw new ApiError(409, 'blocked_by_open_tasks', {
+          task: this.publicTask(room, task),
+          blockers,
+        });
+      }
     }
 
     let noteEntry = null;

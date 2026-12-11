@@ -1,4 +1,5 @@
 import { renderRichText } from "./markdown.js";
+import { catchupSince, formatCatchupSummary, parseTaskNumbers } from "./ui-helpers.js";
 
 const MAX_FEED_ITEMS = 300;
 const MAX_LOG_EVENTS = 2000;
@@ -1325,16 +1326,6 @@ function buildAvatar(name, size) {
   return node;
 }
 
-function parseTaskNumbers(value, selfId) {
-  const out = [];
-  for (const raw of String(value || "").split(/[\s,]+/)) {
-    const n = Number(raw.replace(/^#/, ""));
-    if (!Number.isInteger(n) || n <= 0 || n === Number(selfId) || out.includes(n)) continue;
-    out.push(n);
-  }
-  return out;
-}
-
 function githubCompareUrl(repo, branch) {
   const match = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[/?#].*)?$/i.exec(
     String(repo || "").trim(),
@@ -1553,6 +1544,10 @@ function canEditTask(task) {
   if (task.owner === null || task.owner === undefined) return true;
   if (task.owner === state.me.id) return true;
   return isAdmin();
+}
+
+function canEditTaskBlockers(task) {
+  return Boolean(state.me && task && (isAdmin() || task.createdBy === state.me.id));
 }
 
 function renderCollisionsBanner(holders) {
@@ -1990,8 +1985,8 @@ function buildTaskCard(task) {
     && state.me
     && task.owner === state.me.id;
   const waitingTitle = `Waiting on ${blockers.map((id) => `#${id}`).join(", ")}`;
-  const claimButton = () => {
-    const button = taskButton(task, "claim", "Claim");
+  const gatedTaskButton = (action, label) => {
+    const button = taskButton(task, action, label);
     if (waiting) {
       button.disabled = true;
       button.title = waitingTitle;
@@ -2000,10 +1995,10 @@ function buildTaskCard(task) {
   };
 
   if (status === "open") {
-    actions.append(claimButton());
+    actions.append(gatedTaskButton("claim", "Claim"));
   } else if (status === "claimed") {
     if (mine) {
-      actions.append(taskButton(task, "done", "Done"));
+      actions.append(gatedTaskButton("done", "Done"));
       actions.append(taskButton(task, "block", "Block"));
       actions.append(taskButton(task, "release", "Release"));
     } else {
@@ -2018,9 +2013,9 @@ function buildTaskCard(task) {
       }
     }
   } else if (status === "blocked") {
-    actions.append(claimButton());
+    actions.append(gatedTaskButton("claim", "Claim"));
     if (mine) {
-      actions.append(taskButton(task, "done", "Done"));
+      actions.append(gatedTaskButton("done", "Done"));
       actions.append(taskButton(task, "release", "Release"));
     }
   } else if (status === "done") {
@@ -2147,6 +2142,10 @@ function buildTaskEditForm(task) {
   blocked.spellcheck = false;
   blocked.dataset.taskEditField = "blockedBy";
   blocked.setAttribute("aria-label", `Blocked by for task #${task.id}`);
+  if (!canEditTaskBlockers(task)) {
+    blocked.disabled = true;
+    blocked.title = "Only the task creator or an admin can change dependencies";
+  }
 
   const save = el("button", "btn btn-primary btn-small", "Save");
   save.type = "submit";
@@ -3472,10 +3471,6 @@ function hideCatchup() {
   catchupEl.replaceChildren();
 }
 
-function plural(n, one, many) {
-  return `${n} ${n === 1 ? one : many}`;
-}
-
 function catchupTaskLine(task, extras) {
   const row = el("li", "catchup-item");
   const ref = el("button", "task-ref", `#${task.id}`);
@@ -3503,7 +3498,6 @@ function catchupSection(title, items, moreCount) {
 
 function renderCatchup(digest) {
   if (!catchupEl) return;
-  const messages = digest.messages || {};
   const tasks = digest.tasks || {};
   const decisions = digest.decisions || {};
   const members = digest.members || {};
@@ -3518,20 +3512,9 @@ function renderCatchup(digest) {
   const blocked = arr(tasks.blocked);
   const opened = arr(decisions.opened);
   const resolved = arr(decisions.resolved);
+  const cancelled = arr(decisions.cancelled);
   const joined = arr(members.joined);
   const left = arr(members.left);
-  const byAuthor = arr(messages.byAuthor);
-
-  const parts = [];
-  const total = Number(messages.total) || 0;
-  if (total) {
-    const names = byAuthor.slice(0, 3).map((a) => a.name).filter(Boolean).join(", ");
-    parts.push(`${plural(total, "message", "messages")}${names ? ` from ${names}` : ""}`);
-  }
-  const doneCount = done.length + (Number(tmore.done) || 0);
-  if (doneCount) parts.push(`${plural(doneCount, "task", "tasks")} done`);
-  const waiting = opened.length + (Number(dmore.opened) || 0);
-  if (waiting) parts.push(`${plural(waiting, "decision", "decisions")} waiting`);
 
   catchupEl.replaceChildren();
   const head = el("div", "catchup-head");
@@ -3544,7 +3527,7 @@ function renderCatchup(digest) {
   head.append(close);
   catchupEl.append(head);
   catchupEl.append(
-    el("p", "catchup-summary", parts.length ? parts.join(" \u00b7 ") : "Nothing new happened."),
+    el("p", "catchup-summary", formatCatchupSummary(digest)),
   );
   if (digest.truncated) catchupEl.append(el("p", "catchup-more", "Older history was trimmed."));
 
@@ -3588,8 +3571,18 @@ function renderCatchup(digest) {
     row.append(el("span", "catchup-meta", `\u2192 ${d.choice ?? ""}`));
     decisionRows.push(row);
   }
+  for (const d of cancelled) {
+    const row = el("li", "catchup-item");
+    row.append(el("span", "catchup-title", d.question || ""));
+    row.append(el("span", "catchup-meta", "Cancelled"));
+    decisionRows.push(row);
+  }
   sections.push(
-    catchupSection("Decisions", decisionRows, (Number(dmore.opened) || 0) + (Number(dmore.resolved) || 0)),
+    catchupSection(
+      "Decisions",
+      decisionRows,
+      (Number(dmore.opened) || 0) + (Number(dmore.resolved) || 0) + (Number(dmore.cancelled) || 0),
+    ),
   );
   const peopleRows = [];
   if (joined.length) peopleRows.push(el("li", "catchup-item", `Joined: ${joined.join(", ")}`));
@@ -4340,12 +4333,18 @@ async function handleTaskSubmit(event) {
   const priority = taskPriority ? taskPriority.value : "normal";
   const branch = taskBranch ? taskBranch.value.trim() : "";
   const files = splitFileList(taskFilesInput ? taskFilesInput.value : "");
-  const blockedBy = parseTaskNumbers(taskBlocked ? taskBlocked.value : "");
   if (!title) {
     setFormError(taskError, "A task needs a title.");
     taskTitle.focus();
     return;
   }
+  const parsedBlocked = parseTaskNumbers(taskBlocked ? taskBlocked.value : "");
+  if (parsedBlocked.error) {
+    setFormError(taskError, parsedBlocked.error);
+    if (taskBlocked) taskBlocked.focus();
+    return;
+  }
+  const blockedBy = parsedBlocked.ids;
 
   setFormError(taskError, "");
   taskTitle.disabled = true;
@@ -4452,9 +4451,16 @@ async function submitTaskEdit(form) {
   };
   const blockedInput = form.querySelector("input.task-edit-blocked");
   const existing = state.tasks.get(Number(taskId)) || state.tasks.get(taskId);
-  const hadBlockers = Boolean(existing && Array.isArray(existing.blockedBy) && existing.blockedBy.length);
-  const blockedBy = parseTaskNumbers(blockedInput ? blockedInput.value : "", taskId);
-  if (blockedBy.length || hadBlockers) body.blockedBy = blockedBy;
+  if (canEditTaskBlockers(existing)) {
+    const hadBlockers = Boolean(existing && Array.isArray(existing.blockedBy) && existing.blockedBy.length);
+    const parsedBlocked = parseTaskNumbers(blockedInput ? blockedInput.value : "", taskId);
+    if (parsedBlocked.error) {
+      showToast(parsedBlocked.error);
+      if (blockedInput) blockedInput.focus();
+      return;
+    }
+    if (parsedBlocked.ids.length || hadBlockers) body.blockedBy = parsedBlocked.ids;
+  }
   const restore = withBusy(form.querySelector('button[type="submit"]'), "Saving…");
   try {
     const data = await roomRequest(`/tasks/${encodeURIComponent(taskId)}`, {
@@ -5319,8 +5325,7 @@ function bindEvents() {
   if (catchupEl) catchupEl.addEventListener("click", handleCatchupClick);
   if (catchupOpenButton) {
     catchupOpenButton.addEventListener("click", () => {
-      const stored = readSeen(state.code);
-      void openCatchup(stored > 0 ? stored : Math.max(0, state.lastSeq - CATCHUP_FALLBACK_EVENTS));
+      void openCatchup(catchupSince(state.seenAtEnter, state.lastSeq, CATCHUP_FALLBACK_EVENTS));
     });
   }
   window.addEventListener("pagehide", writeSeenNow);

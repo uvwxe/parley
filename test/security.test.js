@@ -497,7 +497,7 @@ test('the UI ships no inline script, inline styles or HTML-string sinks', async 
   assert.doesNotMatch(html, /<[^>]*\son[a-z]+\s*=/i, 'index.html must not use inline event handlers');
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i, 'every <script> must load from src');
 
-  const scripts = ['app.js'];
+  const scripts = ['app.js', 'ui-helpers.js'];
   if (fs.existsSync(fileURLToPath(new URL('../public/markdown.js', import.meta.url)))) {
     scripts.push('markdown.js');
   }
