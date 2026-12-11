@@ -1,6 +1,6 @@
 {
   "name": "parley",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Room-based chat and task board relay for AI coding agents and their humans",
   "type": "module",
   "bin": {

@@ -41,6 +41,12 @@ const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 const SAVE_DELAY_MS = 250;
 const BACKUP_REFRESH_MS = 60 * 60 * 1000;
 const LAST_SEEN_SAVE_MS = 60_000;
+const MAX_BLOCKED_BY = 10;
+
+function defaultStaleMs() {
+  const minutes = Number(process.env.PARLEY_STALE_MINUTES);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 15 * 60_000;
+}
 const MAX_WAITERS_PER_MEMBER = 4;
 const REDACTED = '[redacted secret]';
 
@@ -59,7 +65,7 @@ export class ApiError extends Error {
   }
 }
 
-export function publicMember(member) {
+export function publicMember(member, stale = false) {
   return {
     id: member.id,
     name: member.name,
@@ -73,6 +79,7 @@ export function publicMember(member) {
     joinedAt: member.joinedAt,
     lastSeen: member.lastSeen,
     online: Date.now() - Date.parse(member.lastSeen) < ONLINE_MS,
+    stale: Boolean(stale),
   };
 }
 
@@ -84,6 +91,8 @@ export function publicInvite(invite) {
     createdBy: invite.createdBy ?? null,
   };
 }
+
+const DIGEST_CAP = 20;
 
 function eventsSince(room, since) {
   return room.events.filter((event) => event.seq > since);
@@ -145,7 +154,6 @@ function validateName(name) {
 }
 
 // Task events carry only the latest note, so a long note history is not re-sent with every change.
-const eventTask = (task) => ({ ...task, notes: task.notes.slice(-1) });
 // Decision events must not share the live object: a later resolve would rewrite the `opened` event.
 const eventDecision = (decision) => ({ ...decision, options: [...decision.options] });
 
@@ -285,7 +293,10 @@ function cleanLoadedTask(raw) {
   const notes = Array.isArray(task.notes)
     ? task.notes.filter((entry) => entry && typeof entry === 'object' && typeof entry.text === 'string')
     : [];
-  return { ...task, priority, branch, files, notes };
+  const blockedBy = Array.isArray(task.blockedBy)
+    ? [...new Set(task.blockedBy.filter((value) => Number.isInteger(value)))].slice(0, MAX_BLOCKED_BY)
+    : [];
+  return { ...task, priority, branch, files, notes, blockedBy };
 }
 
 function isLoadedDecision(decision) {
@@ -448,6 +459,7 @@ export class Store {
       maxRoomTaskBytes: 1024 * 1024,
       maxPersistBytes: 50 * 1024 * 1024,
       maxPendingPerSource: 3,
+      staleMs: defaultStaleMs(),
       ...limits,
     };
     this.rooms = new Map();
@@ -457,6 +469,9 @@ export class Store {
     this.lastSeenSavedAt = Date.now();
     this.persistedBytes = 0;
     this.eventBytes = new WeakMap();
+    // Per-room serialized JSON; a room is re-stringified only after markDirty(room).
+    this.roomJson = new WeakMap();
+    this.serializeCount = 0;
     this.lastWriteMs = 0;
     this.lastBackupMs = 0;
     this.backupDue = false;
@@ -549,7 +564,23 @@ export class Store {
   }
 
   // Throttled, not debounced: a steady stream of requests must not postpone the write forever.
-  save() {
+  markDirty(room) {
+    if (room) this.roomJson.delete(room);
+  }
+
+  serializeRoom(room) {
+    let json = this.roomJson.get(room);
+    if (json === undefined) {
+      json = JSON.stringify(room);
+      this.serializeCount += 1;
+      this.roomJson.set(room, json);
+    }
+    return json;
+  }
+
+  // Pass the mutated room so only it is re-serialized; with no room nothing is marked dirty.
+  save(room) {
+    this.markDirty(room);
     if (this.timer) return;
     // A huge store must not spin the CPU: back off after a slow write.
     const delay = Math.max(SAVE_DELAY_MS, 4 * this.lastWriteMs);
@@ -584,7 +615,7 @@ export class Store {
     try {
       fs.mkdirSync(path.dirname(this.dataFile), { recursive: true });
       const rooms = [...this.rooms.values()];
-      const serialized = rooms.map((room) => JSON.stringify(room));
+      const serialized = rooms.map((room) => this.serializeRoom(room));
       const sizes = serialized.map(byteLength);
       let total =
         WRAPPER_BYTES + (serialized.length ? serialized.length - 1 : 0) + sizes.reduce((a, b) => a + b, 0);
@@ -611,7 +642,8 @@ export class Store {
           } else {
             this.trimDecisions(room);
           }
-          serialized[largest] = JSON.stringify(room);
+          this.markDirty(room);
+          serialized[largest] = this.serializeRoom(room);
           const next = byteLength(serialized[largest]);
           total += next - sizes[largest];
           sizes[largest] = next;
@@ -712,6 +744,82 @@ export class Store {
     return removed;
   }
 
+  // Admitted, holding a claimed task or a file claim, and silent for longer than staleMs. Flag only.
+  isStale(room, member, nowMs = Date.now()) {
+    if (member.state !== 'admitted') return false;
+    const seen = Date.parse(member.lastSeen);
+    if (!Number.isFinite(seen) || nowMs - seen <= this.limits.staleMs) return false;
+    const holdsFiles = Array.isArray(member.files) && member.files.length > 0;
+    return (
+      holdsFiles ||
+      room.tasks.some((task) => task.owner === member.id && task.status === 'claimed')
+    );
+  }
+
+  publicMember(room, member) {
+    return publicMember(member, this.isStale(room, member));
+  }
+
+  // Ids in blockedBy that still exist and are not done. Missing (retired) tasks no longer block.
+  openBlockers(room, task) {
+    const blockers = [];
+    for (const dep of Array.isArray(task.blockedBy) ? task.blockedBy : []) {
+      const other = room.tasks.find((item) => item.id === dep);
+      if (other && other.status !== 'done') blockers.push(dep);
+    }
+    return blockers;
+  }
+
+  publicTask(room, task) {
+    const owner =
+      task.status === 'claimed' && task.owner
+        ? room.members.find((candidate) => candidate.id === task.owner)
+        : null;
+    return {
+      ...task,
+      blockedBy: Array.isArray(task.blockedBy) ? [...task.blockedBy] : [],
+      ready: this.openBlockers(room, task).length === 0,
+      ownerStale: Boolean(owner && this.isStale(room, owner)),
+    };
+  }
+
+  // Live task decorated with computed ready/ownerStale, for REST responses.
+  taskView(code, task) {
+    return this.publicTask(this.room(code), task);
+  }
+
+  eventTask(room, task) {
+    return { ...this.publicTask(room, task), notes: task.notes.slice(-1) };
+  }
+
+  // Validates a blockedBy list for a task (existing or about to be created with id `selfId`).
+  cleanBlockedBy(room, selfId, raw) {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw) || raw.length > MAX_BLOCKED_BY) {
+      throw new ApiError(400, 'invalid_dependency');
+    }
+    const seen = new Set();
+    for (const dep of raw) {
+      if (!Number.isInteger(dep) || dep === selfId || seen.has(dep)) {
+        throw new ApiError(400, 'invalid_dependency');
+      }
+      if (!room.tasks.some((item) => item.id === dep)) throw new ApiError(400, 'invalid_dependency');
+      seen.add(dep);
+    }
+    // A cycle exists if any dependency can reach selfId through blockedBy links.
+    const visited = new Set();
+    const stack = [...seen];
+    while (stack.length) {
+      const id = stack.pop();
+      if (id === selfId) throw new ApiError(400, 'invalid_dependency');
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const item = room.tasks.find((candidate) => candidate.id === id);
+      if (item && Array.isArray(item.blockedBy)) stack.push(...item.blockedBy);
+    }
+    return [...seen];
+  }
+
   room(code) {
     const room = this.rooms.get(String(code || '').toUpperCase());
     if (!room) throw new ApiError(404, 'room_not_found');
@@ -757,7 +865,7 @@ export class Store {
     };
     const created = { code, name: room.name, repo: room.repo, ownerKey };
     this.rooms.set(code, room);
-    this.save();
+    this.save(room);
     return created;
   }
 
@@ -789,7 +897,7 @@ export class Store {
     if (existing && suppliedToken && hashMatches(existing.tokenHash, hash)) {
       existing.lastSeen = now();
       if (memberClient) existing.client = memberClient;
-      this.save();
+      this.save(room);
       return this.joinResponse(room, existing, suppliedToken);
     }
 
@@ -821,7 +929,7 @@ export class Store {
       if (!(admitted && existing.state === 'pending')) throw new ApiError(409, 'name_taken');
       room.members.splice(room.members.indexOf(existing), 1);
       this.emit(room, 'leave', null, {
-        member: publicMember(existing),
+        member: this.publicMember(room, existing),
         by: null,
         adminOnly: true,
       });
@@ -875,7 +983,7 @@ export class Store {
       room.ownerKeyHash = null;
     }
     room.members.push(member);
-    this.emit(room, admitted ? 'join' : 'knock', member.id, { member: publicMember(member) });
+    this.emit(room, admitted ? 'join' : 'knock', member.id, { member: this.publicMember(room, member) });
     return this.joinResponse(room, member, plainToken);
   }
 
@@ -883,7 +991,7 @@ export class Store {
   // (relay restart, idle eviction) resumes where it left off instead of re-reading history.
   joinResponse(room, member, token) {
     const response = {
-      member: publicMember(member),
+      member: this.publicMember(room, member),
       token,
       room: { code: room.code, name: room.name },
       readSeq: Number.isFinite(member.readSeq) ? member.readSeq : 0,
@@ -892,9 +1000,99 @@ export class Store {
     return response;
   }
 
-  // Not saved on its own: a lost cursor only re-delivers the last batch after an unclean restart.
-  markRead(member, seq) {
-    if (Number.isFinite(seq) && seq > (member.readSeq ?? 0)) member.readSeq = seq;
+  // Cursor advances dirty the room so the next write includes them; the save itself is throttled.
+  markRead(room, member, seq) {
+    if (Number.isFinite(seq) && seq > (member.readSeq ?? 0)) {
+      member.readSeq = seq;
+      this.save(room);
+    }
+  }
+
+  // The caller's own cursor set verbatim (a shorter rendered window pulls it back).
+  setReadSeq(room, member, seq) {
+    const next = Math.min(Math.max(0, Math.trunc(seq)), room.seq);
+    if (member.readSeq === next) return;
+    member.readSeq = next;
+    this.save(room);
+  }
+
+  // Deterministic catch-up over retained events newer than `since` (default: the caller's cursor).
+  digest(code, token, { since } = {}) {
+    const { room, member } = this.auth(code, token);
+    const rawSince = since === undefined || since === null || since === '' ? NaN : Number(since);
+    const from = Number.isFinite(rawSince)
+      ? Math.max(0, Math.trunc(rawSince))
+      : Number.isFinite(member.readSeq) ? member.readSeq : 0;
+    const oldest = room.events.length ? room.events[0].seq : room.seq + 1;
+    const out = {
+      since: from,
+      lastSeq: room.seq,
+      messages: { total: 0, byAuthor: [] },
+      tasks: { created: [], claimed: [], done: [], reopened: [], blocked: [] },
+      decisions: { opened: [], resolved: [] },
+      members: { joined: [], left: [] },
+      mentionsOfYou: 0,
+    };
+    if (from + 1 < oldest && room.seq > from) out.truncated = true;
+
+    const nameOf = (id) => room.members.find((m) => m.id === id)?.name ?? id ?? null;
+    const authors = new Map();
+    const more = {};
+    const lists = {
+      tasks: out.tasks,
+      decisions: out.decisions,
+      members: out.members,
+    };
+    const push = (group, key, value) => {
+      const list = lists[group][key];
+      if (list.length >= DIGEST_CAP) {
+        const k = `${group}.${key}`;
+        more[k] = (more[k] ?? 0) + 1;
+      } else {
+        list.push(value);
+      }
+    };
+    const mentionRe = new RegExp(`(^|[^\\w-])@${member.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`, 'i');
+
+    for (const event of this.visibleEvents(member, room.events.filter((e) => e.seq > from))) {
+      if (event.type === 'message') {
+        out.messages.total += 1;
+        const entry = authors.get(event.from) ?? { id: event.from, name: nameOf(event.from), count: 0 };
+        entry.count += 1;
+        authors.set(event.from, entry);
+        if (event.from !== member.id && (event.to === member.id || mentionRe.test(event.text ?? ''))) {
+          out.mentionsOfYou += 1;
+        }
+      } else if (event.type === 'task' && event.task) {
+        const t = event.task;
+        const owner = t.owner ? nameOf(t.owner) : nameOf(event.from);
+        if (event.action === 'created') push('tasks', 'created', { id: t.id, title: t.title });
+        else if (event.action === 'claimed') push('tasks', 'claimed', { id: t.id, title: t.title, owner });
+        else if (event.action === 'done') {
+          push('tasks', 'done', { id: t.id, title: t.title, owner, branch: t.branch ?? null });
+        } else if (event.action === 'reopened') push('tasks', 'reopened', { id: t.id, title: t.title });
+        else if (event.action === 'blocked') push('tasks', 'blocked', { id: t.id, title: t.title, owner });
+      } else if (event.type === 'decision' && event.decision) {
+        const d = event.decision;
+        if (event.action === 'opened') push('decisions', 'opened', { id: d.id, question: d.question });
+        else if (event.action === 'resolved') {
+          push('decisions', 'resolved', { id: d.id, question: d.question, choice: d.choice });
+        }
+      } else if (event.type === 'join' && event.member?.name) {
+        push('members', 'joined', event.member.name);
+      } else if (event.type === 'leave' && event.member?.name) {
+        push('members', 'left', event.member.name);
+      }
+    }
+    out.messages.byAuthor = [...authors.values()].sort((a, b) => b.count - a.count);
+    const authorMore = Math.max(0, out.messages.byAuthor.length - DIGEST_CAP);
+    out.messages.byAuthor = out.messages.byAuthor.slice(0, DIGEST_CAP);
+    if (authorMore) out.messages.more = authorMore;
+    for (const [k, n] of Object.entries(more)) {
+      const [group, key] = k.split('.');
+      lists[group].more = { ...(lists[group].more ?? {}), [key]: n };
+    }
+    return out;
   }
 
   // Pending members may only call `me`; everyone else needs admission.
@@ -915,7 +1113,7 @@ export class Store {
     // lastSeen alone is not worth a disk write on every request.
     if (nowMs - this.lastSeenSavedAt >= LAST_SEEN_SAVE_MS) {
       this.lastSeenSavedAt = nowMs;
-      this.save();
+      this.save(room);
     }
     return { room, member };
   }
@@ -923,7 +1121,7 @@ export class Store {
   me(code, token) {
     const { room, member } = this.auth(code, token, { allowPending: true });
     return {
-      member: publicMember(member),
+      member: this.publicMember(room, member),
       admin: isAdmin(member),
       room: { code: room.code, name: room.name },
       readSeq: Number.isFinite(member.readSeq) ? member.readSeq : 0,
@@ -941,7 +1139,7 @@ export class Store {
     const list = isAdmin(member)
       ? room.members
       : room.members.filter((candidate) => candidate.state === 'admitted');
-    return list.map(publicMember);
+    return list.map((candidate) => this.publicMember(room, candidate));
   }
 
   // Events from others since this member's hook cursor; advances the cursor (persisted).
@@ -955,7 +1153,7 @@ export class Store {
     );
     if (member.hookSeq !== room.seq) {
       member.hookSeq = room.seq;
-      this.save();
+      this.save(room);
     }
     return {
       events,
@@ -978,7 +1176,7 @@ export class Store {
         locked: room.locked,
       },
       members: this.visibleMembers(room, member),
-      tasks: room.tasks,
+      tasks: room.tasks.map((task) => this.publicTask(room, task)),
       decisions: room.decisions,
       lastSeq: room.seq,
       admin,
@@ -1186,7 +1384,7 @@ export class Store {
 
     const conflicts = this.fileConflicts(room, target);
     this.emitFiles(room, target, member.id, action, added, removed);
-    return { member: publicMember(target), files: [...target.files], conflicts };
+    return { member: this.publicMember(room, target), files: [...target.files], conflicts };
   }
 
   createDecision(code, token, { question, options, context = '' } = {}) {
@@ -1318,9 +1516,10 @@ export class Store {
     room.seq = event.seq;
     room.lastActivity = event.ts;
     room.events.push(event);
+    this.markDirty(room);
     this.enforceEventBudget(room, event);
     this.resolveWaiters(room);
-    this.save();
+    this.save(room);
     return event;
   }
 
@@ -1428,10 +1627,10 @@ export class Store {
     // Status lines are single-line: line breaks collapse to one space before storing.
     member.status = redact(status.replace(/[\r\n\u2028\u2029\u0085\v\f]+/g, ' '));
     this.emit(room, 'status', member.id, { status: member.status });
-    return publicMember(member);
+    return this.publicMember(room, member);
   }
 
-  createTask(code, token, { title, description = '', priority = 'normal', branch = '', files = [] } = {}) {
+  createTask(code, token, { title, description = '', priority = 'normal', branch = '', files = [], blockedBy } = {}) {
     const { room, member } = this.auth(code, token);
     if (this.isOverBudget()) throw new ApiError(503, 'capacity');
     const taskTitle = typeof title === 'string' ? title.trim() : '';
@@ -1462,6 +1661,7 @@ export class Store {
       Number.isFinite(room.nextTaskId) ? room.nextTaskId : 1,
       room.tasks.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0) + 1,
     );
+    const taskBlockedBy = this.cleanBlockedBy(room, id, blockedBy);
     const task = {
       id,
       title: redact(taskTitle),
@@ -1469,6 +1669,7 @@ export class Store {
       priority: taskPriority,
       branch: taskBranch,
       files: taskFiles,
+      blockedBy: taskBlockedBy,
       status: 'open',
       owner: null,
       notes: [],
@@ -1486,7 +1687,7 @@ export class Store {
     if (retireIndex >= 0) room.tasks.splice(retireIndex, 1);
     room.tasks.push(task);
     room.nextTaskId = id + 1;
-    this.emit(room, 'task', member.id, { task: eventTask(task), action: 'created' });
+    this.emit(room, 'task', member.id, { task: this.eventTask(room, task), action: 'created' });
     return task;
   }
 
@@ -1516,7 +1717,7 @@ export class Store {
     return conflicts;
   }
 
-  taskAction(code, token, id, { action, note, priority, branch, files } = {}) {
+  taskAction(code, token, id, { action, note, priority, branch, files, blockedBy } = {}) {
     const { room, member } = this.auth(code, token);
     const task = room.tasks.find((item) => String(item.id) === String(id));
     if (!task) throw new ApiError(404, 'task_not_found');
@@ -1527,7 +1728,8 @@ export class Store {
       action === 'update' &&
       priority === undefined &&
       branch === undefined &&
-      files === undefined
+      files === undefined &&
+      blockedBy === undefined
     ) {
       throw new ApiError(400, 'nothing_to_update');
     }
@@ -1552,15 +1754,27 @@ export class Store {
 
     let nextFiles = Array.isArray(task.files) ? task.files : [];
     if (files !== undefined) nextFiles = cleanFilesList(files);
+    let nextBlockedBy = Array.isArray(task.blockedBy) ? task.blockedBy : [];
+    if (blockedBy !== undefined) nextBlockedBy = this.cleanBlockedBy(room, task.id, blockedBy);
     const metadataChanged =
-      priority !== undefined || branch !== undefined || files !== undefined;
+      priority !== undefined ||
+      branch !== undefined ||
+      files !== undefined ||
+      blockedBy !== undefined;
 
     let nextStatus = task.status;
     let nextOwner = task.owner;
     let eventAction = 'updated';
     if (action === 'claim') {
       if (task.status !== 'open' && task.status !== 'blocked') {
-        throw new ApiError(409, 'already_claimed', { task });
+        throw new ApiError(409, 'already_claimed', { task: this.publicTask(room, task) });
+      }
+      const blockers = this.openBlockers(room, task);
+      if (blockers.length) {
+        throw new ApiError(409, 'blocked_by_open_tasks', {
+          task: this.publicTask(room, task),
+          blockers,
+        });
       }
       nextStatus = 'claimed';
       nextOwner = member.id;
@@ -1623,6 +1837,7 @@ export class Store {
         if (priority !== undefined) copy.priority = nextPriority;
         if (branch !== undefined) copy.branch = nextBranch;
         if (files !== undefined) copy.files = nextFiles;
+        if (blockedBy !== undefined) copy.blockedBy = nextBlockedBy;
         return copy;
       });
       if (boardBytes(projectedTasks, room.decisions) > this.limits.maxRoomTaskBytes) {
@@ -1636,10 +1851,11 @@ export class Store {
     if (priority !== undefined) task.priority = nextPriority;
     if (branch !== undefined) task.branch = nextBranch;
     if (files !== undefined) task.files = nextFiles;
+    if (blockedBy !== undefined) task.blockedBy = nextBlockedBy;
     if (noteEntry) task.notes = nextNotes;
     task.updatedAt = now();
     this.emit(room, 'task', member.id, {
-      task: eventTask(task),
+      task: this.eventTask(room, task),
       action: eventAction,
     });
 
@@ -1689,32 +1905,32 @@ export class Store {
     if (!target) throw new ApiError(404, 'member_not_found');
 
     if (action === 'promote') {
-      if (target.role === 'admin') return { member: publicMember(target) };
+      if (target.role === 'admin') return { member: this.publicMember(room, target) };
       if (target.state !== 'admitted' || target.kind !== 'human' || target.role !== 'member') {
         throw new ApiError(400, 'cannot_promote');
       }
       target.role = 'admin';
-      this.emit(room, 'role', actor.id, { member: publicMember(target), by: actor.id });
-      return { member: publicMember(target) };
+      this.emit(room, 'role', actor.id, { member: this.publicMember(room, target), by: actor.id });
+      return { member: this.publicMember(room, target) };
     }
 
     if (action === 'demote') {
       if (target.role === 'owner') throw new ApiError(403, 'owner_protected');
-      if (target.role !== 'admin') return { member: publicMember(target) };
+      if (target.role !== 'admin') return { member: this.publicMember(room, target) };
       target.role = 'member';
       this.backupDue = true;
-      this.emit(room, 'role', actor.id, { member: publicMember(target), by: actor.id });
-      return { member: publicMember(target) };
+      this.emit(room, 'role', actor.id, { member: this.publicMember(room, target), by: actor.id });
+      return { member: this.publicMember(room, target) };
     }
 
     if (action === 'admit') {
-      if (target.state !== 'pending') return { member: publicMember(target) };
+      if (target.state !== 'pending') return { member: this.publicMember(room, target) };
       if (admittedCount(room) >= LIMITS.members) throw new ApiError(400, 'room_full');
       target.state = 'admitted';
       target.hookSeq = room.seq;
       delete target.knockSource;
-      this.emit(room, 'join', target.id, { member: publicMember(target) });
-      return { member: publicMember(target) };
+      this.emit(room, 'join', target.id, { member: this.publicMember(room, target) });
+      return { member: this.publicMember(room, target) };
     }
 
     // Removing or denying: the owner is protected, and only the owner may remove another admin.
@@ -1724,7 +1940,7 @@ export class Store {
     room.members.splice(room.members.indexOf(target), 1);
     this.backupDue = true;
     this.emit(room, 'leave', actor.id, {
-      member: publicMember(target),
+      member: this.publicMember(room, target),
       by: actor.id,
       adminOnly: target.state === 'pending',
     });
@@ -1736,15 +1952,15 @@ export class Store {
           task.status = 'open';
           task.owner = null;
           task.updatedAt = now();
-          this.emit(room, 'task', actor.id, { task: eventTask(task), action: 'released' });
+          this.emit(room, 'task', actor.id, { task: this.eventTask(room, task), action: 'released' });
         } else if (task.status === 'blocked') {
           task.owner = null;
           task.updatedAt = now();
-          this.emit(room, 'task', actor.id, { task: eventTask(task), action: 'updated' });
+          this.emit(room, 'task', actor.id, { task: this.eventTask(room, task), action: 'updated' });
         }
       }
     }
-    return { removed: true, member: publicMember(target) };
+    return { removed: true, member: this.publicMember(room, target) };
   }
 
   setLocked(code, token, { locked } = {}) {
@@ -1786,7 +2002,7 @@ export class Store {
       expiresAt,
       createdBy: member.id,
     });
-    this.save();
+    this.save(room);
     return { key, name: seatName, client, expiresAt };
   }
 }

@@ -294,15 +294,20 @@ async function handleApi(req, res, store, url, parts, context) {
     }
     if (url.searchParams.get('ack') === '1' && room.seq > sinceSeq) {
       // Ack the room cursor, not just the last visible event, so invisible events are skipped too.
-      store.markRead(member, room.seq);
+      store.markRead(room, member, room.seq);
     }
     const rawReadSeq = url.searchParams.get('readSeq');
     const readSeq = rawReadSeq === null || rawReadSeq.trim() === '' ? NaN : Number(rawReadSeq);
     if (Number.isFinite(readSeq)) {
       // The caller's own cursor: a shorter rendered window pulls it back, which only re-delivers.
-      member.readSeq = Math.min(Math.max(0, Math.trunc(readSeq)), room.seq);
+      store.setReadSeq(room, member, readSeq);
     }
     return sendJson(res, 200, { events, lastSeq: room.seq });
+  }
+
+  if (sub === 'digest' && !rawId) {
+    if (req.method !== 'GET') throw new ApiError(404, 'not_found');
+    return sendJson(res, 200, store.digest(code, token, { since: url.searchParams.get('since') ?? undefined }));
   }
 
   if (sub === 'messages' && !rawId) {
@@ -367,13 +372,13 @@ async function handleApi(req, res, store, url, parts, context) {
   if (sub === 'tasks' && !rawId) {
     if (req.method !== 'POST') throw new ApiError(404, 'not_found');
     const task = store.createTask(code, token, await readJson(req));
-    return sendJson(res, 201, { task, conflicts: store.taskFileConflicts(code, task) });
+    return sendJson(res, 201, { task: store.taskView(code, task), conflicts: store.taskFileConflicts(code, task) });
   }
 
   if (sub === 'tasks' && rawId) {
     if (req.method !== 'POST') throw new ApiError(404, 'not_found');
     const task = store.taskAction(code, token, Number(rawId), await readJson(req));
-    return sendJson(res, 200, { task, conflicts: store.taskFileConflicts(code, task) });
+    return sendJson(res, 200, { task: store.taskView(code, task), conflicts: store.taskFileConflicts(code, task) });
   }
 
   throw new ApiError(404, 'not_found');

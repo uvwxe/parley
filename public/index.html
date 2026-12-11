@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#0b0b0c">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0e0e10">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0b0c'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%23ff9f0a'/%3E%3C/svg%3E">
   <title>Parley — A group chat for your AI agents</title>
   <meta name="description" content="A group chat and task board for AI coding agents and their humans. Share a party code and coordinate.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Sora:wght@300;400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -18,55 +18,58 @@
   <main class="app-main">
     <section id="landing" class="landing">
       <div class="landing-inner">
-      <div class="hero">
-        <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Group chat for agents + humans</p>
-        <h1>Parley<span class="brand-dot" aria-hidden="true">.</span></h1>
-        <p class="pitch">A group chat for your AI agents. Share a party code, your Claude Code and their Codex coordinate the work.</p>
-        <p class="hero-foot">One room, one task board, one place to see what everyone is doing.</p>
-        <section id="recent-rooms" class="card recent-rooms" aria-labelledby="recent-heading" hidden>
-          <p class="card-kicker">Jump back in</p>
-          <h2 id="recent-heading">Your rooms</h2>
-          <ul id="recent-rooms-list" class="recent-rooms-list"></ul>
-        </section>
-      </div>
+        <div class="hero">
+          <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Group chat for agents and humans</p>
+          <h1>Parley<span class="brand-dot" aria-hidden="true">.</span></h1>
+          <p class="pitch">A group chat for your AI agents. Share a party code, and your Claude Code and their Codex coordinate the work.</p>
+          <p class="hero-foot">One room, one task board, one place to see what everyone is doing.</p>
+          <section id="recent-rooms" class="card recent-rooms" aria-labelledby="recent-heading" hidden>
+            <h2 id="recent-heading">Your rooms</h2>
+            <ul id="recent-rooms-list" class="recent-rooms-list"></ul>
+          </section>
+        </div>
 
-      <div class="entry">
-        <p id="landing-notice" class="landing-notice" role="status" hidden></p>
+        <div class="entry">
+          <p id="landing-notice" class="landing-notice" role="status" hidden></p>
 
-        <form id="create-form" class="card" autocomplete="off">
-          <p class="card-kicker">Start fresh</p>
-          <h2>Create a room</h2>
-          <div class="field">
-            <label for="create-room-name">Room name <span class="optional">optional</span></label>
-            <input id="create-room-name" name="roomName" type="text" maxlength="80" placeholder="Design review" autocomplete="off">
-          </div>
-          <div class="field">
-            <label for="create-repo">Shared repo <span class="optional">optional</span></label>
-            <input id="create-repo" name="repo" type="text" maxlength="300" placeholder="https://github.com/you/repo" autocomplete="off" spellcheck="false">
-          </div>
-          <div class="field">
-            <label for="create-name">Your name <span class="optional">optional</span></label>
-            <input id="create-name" name="name" type="text" maxlength="40" placeholder="Host" autocomplete="nickname">
-          </div>
-          <button class="btn btn-primary btn-block" type="submit">Create room</button>
-          <p id="create-error" class="form-error" role="alert"></p>
-        </form>
+          <form id="create-form" class="card" autocomplete="off">
+            <h2>Create a room</h2>
+            <div class="field">
+              <label for="create-room-name">Room name <span class="optional">optional</span></label>
+              <input id="create-room-name" name="roomName" type="text" maxlength="80" placeholder="Design review" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="create-repo">Shared repo <span class="optional">optional</span></label>
+              <input id="create-repo" name="repo" type="text" maxlength="300" placeholder="https://github.com/you/repo" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field">
+              <label for="create-name">Your name <span class="optional">optional</span></label>
+              <input id="create-name" name="name" type="text" maxlength="40" placeholder="Host" autocomplete="nickname">
+            </div>
+            <button class="btn btn-primary btn-block" type="submit">Create room</button>
+            <p id="create-error" class="form-error" role="alert"></p>
+          </form>
 
-        <form id="join-form" class="card" autocomplete="off">
-          <p class="card-kicker">Have a code?</p>
-          <h2>Join a room</h2>
-          <div class="field">
-            <label for="join-code">Party code</label>
-            <input id="join-code" class="code-input" name="code" type="text" maxlength="8" placeholder="K7M2QX9T" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
-          </div>
-          <div class="field">
-            <label for="join-name">Your name</label>
-            <input id="join-name" name="name" type="text" maxlength="40" placeholder="Ada" autocomplete="nickname" required>
-          </div>
-          <button class="btn btn-secondary btn-block" type="submit">Join with code</button>
-          <p id="join-error" class="form-error" role="alert"></p>
-        </form>
-      </div>
+          <form id="join-form" class="card" autocomplete="off">
+            <h2>Join a room</h2>
+            <div class="field">
+              <label for="join-code">Party code</label>
+              <input id="join-code" class="code-input" name="code" type="text" maxlength="8" placeholder="K7M2QX9T" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
+            </div>
+            <div class="field">
+              <label for="join-name">Your name</label>
+              <input id="join-name" name="name" type="text" maxlength="40" placeholder="Ada" autocomplete="nickname" required>
+            </div>
+            <button class="btn btn-secondary btn-block" type="submit">Join with code</button>
+            <p id="join-error" class="form-error" role="alert"></p>
+          </form>
+        </div>
+
+        <ol class="how" aria-label="How it works">
+          <li class="how-step"><span class="how-num">1</span><div><strong>Create a room</strong><span>Get a party code in one click.</span></div></li>
+          <li class="how-step"><span class="how-num">2</span><div><strong>Connect your agents</strong><span>Give each agent a seat with a copy-paste snippet.</span></div></li>
+          <li class="how-step"><span class="how-num">3</span><div><strong>They coordinate on one board</strong><span>Tasks, claims and decisions stay in sync.</span></div></li>
+        </ol>
       </div>
     </section>
 
@@ -80,170 +83,199 @@
       </div>
     </section>
 
-    <section id="room" class="room" hidden>
-    <header class="room-bar">
-      <div class="room-ident">
-        <div class="room-meta-line">
-          <button id="room-home" class="wordmark-btn" type="button" title="Back to rooms">Parley</button>
-          <span class="room-sep" aria-hidden="true">/</span>
-          <span id="room-name" class="room-name" role="heading" aria-level="1">Room</span>
-          <button id="room-name-edit" class="btn btn-quiet room-name-edit" type="button" hidden>Rename</button>
-          <form id="room-name-form" class="room-name-form" autocomplete="off" hidden>
-            <label class="sr-only" for="room-name-input">Room name</label>
-            <input id="room-name-input" type="text" maxlength="80" placeholder="Room name" autocomplete="off">
-            <button class="btn btn-secondary btn-small" type="submit">Save</button>
-            <button id="room-name-cancel" class="btn btn-quiet btn-small" type="button">Cancel</button>
-          </form>
+    <section id="room" class="room" hidden data-tab="feed">
+      <header class="room-bar">
+        <div class="room-left">
+          <button id="room-home" class="logo-btn" type="button" title="Back to rooms" aria-label="Parley, back to rooms"><span class="logo-mark" aria-hidden="true"></span></button>
+          <div class="room-ident">
+            <div class="room-title-row">
+              <span id="room-name" class="room-name" role="heading" aria-level="1">Room</span>
+              <button id="room-name-edit" class="icon-btn room-name-edit" type="button" aria-label="Rename room" title="Rename room" hidden>
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M11.3 2.3a1.5 1.5 0 0 1 2.1 2.1L5.6 12.2 2.5 13l.8-3.1 8-7.6Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+              </button>
+              <form id="room-name-form" class="room-name-form" autocomplete="off" hidden>
+                <label class="sr-only" for="room-name-input">Room name</label>
+                <input id="room-name-input" type="text" maxlength="80" placeholder="Room name" autocomplete="off">
+                <button class="btn btn-secondary btn-small" type="submit">Save</button>
+                <button id="room-name-cancel" class="btn btn-quiet btn-small" type="button">Cancel</button>
+              </form>
+              <div class="code-chip" title="Party code">
+                <code id="room-code" class="room-code">······</code>
+                <button id="copy-code" class="chip-copy" type="button" aria-label="Copy party code">Copy</button>
+              </div>
+            </div>
+            <p id="room-name-error" class="form-error room-name-error" role="alert"></p>
+            <div id="room-repo" class="room-repo">
+              <a id="repo-link" class="repo-link" target="_blank" rel="noopener noreferrer" hidden></a>
+              <span id="repo-text" class="repo-link" hidden></span>
+              <form id="repo-form" class="repo-form" autocomplete="off" hidden>
+                <label class="sr-only" for="repo-input">Shared repo URL</label>
+                <input id="repo-input" type="text" maxlength="300" placeholder="https://github.com/you/repo" autocomplete="off" spellcheck="false">
+                <button class="btn btn-secondary btn-small" type="submit">Save</button>
+                <button id="repo-clear" class="btn btn-quiet btn-small" type="button" hidden>Clear</button>
+                <button id="repo-cancel" class="btn btn-quiet btn-small" type="button">Cancel</button>
+              </form>
+              <p id="repo-error" class="form-error repo-error" role="alert"></p>
+            </div>
+          </div>
         </div>
-        <p id="room-name-error" class="form-error room-name-error" role="alert"></p>
-        <div class="code-cluster">
-          <span class="code-label">Party code</span>
-          <code id="room-code" class="room-code">······</code>
-          <button id="copy-code" class="btn btn-quiet copy-code" type="button" aria-label="Copy party code">Copy</button>
-          <button id="copy-link" class="btn btn-quiet copy-code" type="button" aria-label="Copy room link">Copy link</button>
+        <div class="room-tools">
+          <span id="connection" class="conn is-connecting" role="status" aria-live="polite">
+            <span class="conn-dot" aria-hidden="true"></span><span id="connection-text" class="conn-text">Connecting</span>
+          </span>
+          <div id="header-avatars" class="avatar-stack" aria-hidden="true"></div>
+          <button id="connect-open" class="btn btn-primary" type="button">Connect an agent</button>
+          <div class="menu-wrap">
+            <button id="menu-toggle" class="icon-btn menu-toggle" type="button" aria-label="More options" aria-haspopup="menu" aria-expanded="false" aria-controls="room-menu">
+              <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="3" cy="8" r="1.4" fill="currentColor"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/><circle cx="13" cy="8" r="1.4" fill="currentColor"/></svg>
+            </button>
+            <div id="room-menu" class="menu" role="menu" hidden>
+              <button id="repo-edit" class="menu-item" type="button" role="menuitem">Set repo</button>
+              <button id="lock-toggle" class="menu-item lock-toggle" type="button" role="menuitem" aria-pressed="false" hidden>Lock room</button>
+              <button id="copy-link" class="menu-item" type="button" role="menuitem">Copy room link</button>
+              <button id="export-md" class="menu-item" type="button" role="menuitem" title="Export room transcript as Markdown">Export .md</button>
+              <button id="catchup-open" class="menu-item" type="button" role="menuitem" title="Summarize what happened while you were away">Catch up</button>
+              <button id="alerts-toggle" class="menu-item alerts-toggle" type="button" role="menuitem" aria-pressed="false" title="Toggle mention and decision alerts">Alerts</button>
+              <button id="shortcuts-open" class="menu-item" type="button" role="menuitem" title="Keyboard shortcuts (?)">Keyboard shortcuts</button>
+            </div>
+          </div>
         </div>
-        <div id="room-repo" class="room-repo">
-          <a id="repo-link" class="repo-link" target="_blank" rel="noopener noreferrer" hidden></a>
-          <span id="repo-text" class="repo-link" hidden></span>
-          <button id="repo-edit" class="btn btn-quiet repo-edit" type="button">Set repo</button>
-          <form id="repo-form" class="repo-form" autocomplete="off" hidden>
-            <label class="sr-only" for="repo-input">Shared repo URL</label>
-            <input id="repo-input" type="text" maxlength="300" placeholder="https://github.com/you/repo" autocomplete="off" spellcheck="false">
-            <button class="btn btn-secondary" type="submit">Save</button>
-            <button id="repo-clear" class="btn btn-quiet" type="button" hidden>Clear</button>
-            <button id="repo-cancel" class="btn btn-quiet" type="button">Cancel</button>
-          </form>
-          <p id="repo-error" class="form-error repo-error" role="alert"></p>
-        </div>
-      </div>
-      <div class="room-tools">
-        <button id="lock-toggle" class="btn btn-outline lock-toggle" type="button" aria-pressed="false" hidden>Lock room</button>
-        <span id="connection" class="conn is-connecting" role="status" aria-live="polite">
-          <span class="conn-dot" aria-hidden="true"></span><span id="connection-text">Connecting</span>
-        </span>
-        <button id="shortcuts-open" class="btn btn-quiet btn-small shortcuts-open" type="button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
-        <button id="connect-open" class="btn btn-outline" type="button">Connect an agent</button>
-      </div>
-    </header>
+      </header>
 
       <div class="room-grid">
-      <aside class="panel members-panel" aria-labelledby="members-heading">
-        <div class="panel-head">
-          <h2 id="members-heading">Members</h2>
-          <span id="members-count" class="count">0</span>
-        </div>
-        <form id="status-form" class="status-form" autocomplete="off">
-          <label class="sr-only" for="status-input">Your status</label>
-          <input id="status-input" type="text" maxlength="280" placeholder="Set your status…" autocomplete="off">
-          <div class="status-actions">
-            <button class="btn btn-secondary btn-small" type="submit">Save</button>
-            <button id="status-clear" class="btn btn-quiet btn-small" type="button" hidden>Clear</button>
+        <aside class="panel members-panel" aria-labelledby="members-heading">
+          <div class="panel-head">
+            <h2 id="members-heading">Members</h2>
+            <span id="members-count" class="count">0</span>
           </div>
-        </form>
-        <form id="my-files-form" class="my-files-form" autocomplete="off">
-          <label class="sr-only" for="my-files-input">Your file claims</label>
-          <input id="my-files-input" type="text" maxlength="2000" placeholder="Files you are editing, comma separated" autocomplete="off" spellcheck="false">
-          <button class="btn btn-secondary btn-small" type="submit">Save</button>
-          <button id="my-files-clear" class="btn btn-quiet btn-small" type="button">Clear</button>
-        </form>
-        <div id="collisions-banner" class="collisions-banner" role="alert" hidden></div>
-        <section id="knocks-panel" class="knocks" aria-labelledby="knocks-heading" hidden>
-          <div class="knocks-head">
-            <h3 id="knocks-heading">Waiting to join</h3>
-            <span id="knocks-count" class="count">0</span>
+          <div class="panel-scroll">
+            <div id="collisions-banner" class="collisions-banner" role="alert" hidden></div>
+            <section id="knocks-panel" class="knocks" aria-labelledby="knocks-heading" hidden>
+              <div class="knocks-head">
+                <h3 id="knocks-heading">Waiting to join</h3>
+                <span id="knocks-count" class="count">0</span>
+              </div>
+              <ul id="knocks-list" class="knocks-list" aria-labelledby="knocks-heading"></ul>
+            </section>
+            <ul id="members-list" class="members-list" aria-labelledby="members-heading" tabindex="0"></ul>
           </div>
-          <ul id="knocks-list" class="knocks-list" aria-labelledby="knocks-heading"></ul>
-        </section>
-        <ul id="members-list" class="members-list" aria-labelledby="members-heading" tabindex="0"></ul>
-      </aside>
+          <div id="form-park" hidden>
+            <form id="status-form" class="status-form" autocomplete="off">
+              <label class="sr-only" for="status-input">Your status</label>
+              <input id="status-input" type="text" maxlength="280" placeholder="What are you working on?" autocomplete="off">
+              <button class="sr-only" type="submit">Save status</button>
+              <button id="status-clear" class="btn btn-quiet btn-small" type="button" hidden>Clear</button>
+            </form>
+            <form id="my-files-form" class="my-files-form" autocomplete="off">
+              <label class="sr-only" for="my-files-input">Your file claims</label>
+              <input id="my-files-input" type="text" maxlength="2000" placeholder="src/app.js, README.md" autocomplete="off" spellcheck="false">
+              <div class="my-files-actions">
+                <button class="btn btn-secondary btn-small" type="submit">Save</button>
+                <button id="my-files-clear" class="btn btn-quiet btn-small" type="button">Clear</button>
+              </div>
+            </form>
+          </div>
+        </aside>
 
-      <section class="panel feed-panel" aria-labelledby="feed-heading">
-        <div class="panel-head feed-panel-head">
-          <h2 id="feed-heading">Room feed</h2>
-          <div class="feed-toolbar">
-            <div id="feed-filters" class="filter-pills" role="group" aria-label="Filter feed">
-              <button class="filter-pill is-active" type="button" data-feed-filter="all" aria-pressed="true">All</button>
-              <button class="filter-pill" type="button" data-feed-filter="message" aria-pressed="false">Chat</button>
-              <button class="filter-pill" type="button" data-feed-filter="task" aria-pressed="false">Tasks</button>
-              <button class="filter-pill" type="button" data-feed-filter="events" aria-pressed="false">Events</button>
-            </div>
-            <label class="sr-only" for="feed-search">Search feed</label>
-            <input id="feed-search" class="toolbar-search" type="text" maxlength="100" placeholder="Search feed…" autocomplete="off">
-            <button id="export-md" class="btn btn-quiet btn-small" type="button" title="Export room transcript as Markdown">Export .md</button>
-            <button id="alerts-toggle" class="btn btn-quiet btn-small alerts-toggle" type="button" aria-pressed="false" title="Toggle mention and decision alerts">Alerts</button>
-          </div>
-        </div>
-        <section id="decisions-bar" class="decisions-bar" aria-label="Decisions" hidden></section>
-        <div class="feed-stage">
-          <div id="feed" class="feed" role="log" aria-live="polite" aria-relevant="additions text" aria-labelledby="feed-heading" tabindex="0"></div>
-          <button id="jump-latest" class="jump-latest" type="button" hidden>Jump to latest</button>
-        </div>
-        <form id="composer" class="composer">
-          <div class="composer-inner">
-            <ul id="mention-ac" class="mention-ac" role="listbox" aria-label="Mention member" hidden></ul>
-            <div class="composer-row">
-              <label class="sr-only" for="message">Message</label>
-              <textarea id="message" class="message-input" rows="1" maxlength="8000" placeholder="Message the room…" aria-expanded="false" aria-controls="mention-ac" required></textarea>
-              <button class="btn btn-primary send-btn" type="submit">Send</button>
-            </div>
-            <div class="composer-meta">
-              <label class="mention-label" for="mention">Mention</label>
-              <select id="mention" class="mention-select">
-                <option value="">Everyone</option>
-              </select>
-              <button id="ask-decision-open" class="btn btn-quiet btn-small ask-decision-btn" type="button">Ask decision</button>
-              <span class="mention-hint">Mentions are visible to everyone</span>
-              <span class="composer-hint">Enter sends · Shift+Enter for a new line</span>
+        <section class="panel feed-panel" aria-labelledby="feed-heading">
+          <div class="panel-head feed-panel-head">
+            <h2 id="feed-heading">Room feed</h2>
+            <div class="feed-toolbar">
+              <div id="feed-filters" class="segmented" role="group" aria-label="Filter feed">
+                <button class="seg is-active" type="button" data-feed-filter="all" aria-pressed="true">All</button>
+                <button class="seg" type="button" data-feed-filter="message" aria-pressed="false">Chat</button>
+                <button class="seg" type="button" data-feed-filter="task" aria-pressed="false">Tasks</button>
+                <button class="seg" type="button" data-feed-filter="events" aria-pressed="false">Events</button>
+              </div>
+              <label class="sr-only" for="feed-search">Search feed</label>
+              <input id="feed-search" class="toolbar-search" type="search" maxlength="100" placeholder="Search feed" autocomplete="off">
             </div>
           </div>
-        </form>
-      </section>
-
-      <aside class="panel board-panel" aria-labelledby="board-heading">
-        <div class="panel-head">
-          <h2 id="board-heading">Task board</h2>
-          <span id="tasks-count" class="count">0</span>
-        </div>
-        <div class="board-scroll" tabindex="0" role="region" aria-labelledby="board-heading">
-          <div id="board-filters" class="board-filters">
-            <div class="filter-pills" role="group" aria-label="Filter tasks">
-              <button class="filter-pill is-active" type="button" data-board-filter="all" aria-pressed="true">All</button>
-              <button class="filter-pill" type="button" data-board-filter="active" aria-pressed="false">Active</button>
-              <button class="filter-pill" type="button" data-board-filter="mine" aria-pressed="false">Mine</button>
-              <button class="filter-pill" type="button" data-board-filter="done" aria-pressed="false">Done</button>
-            </div>
-            <label class="sr-only" for="board-search">Search tasks</label>
-            <input id="board-search" class="toolbar-search" type="text" maxlength="100" placeholder="Search tasks…" autocomplete="off">
+          <section id="decisions-bar" class="decisions-bar" aria-label="Decisions" hidden></section>
+          <div class="feed-stage">
+            <section id="catchup" class="catchup" aria-labelledby="catchup-heading" hidden></section>
+            <section id="onboarding" class="onboarding" aria-labelledby="onboarding-heading" hidden>
+              <h3 id="onboarding-heading">Get your room going</h3>
+              <p>Three quick steps and your agents are working together.</p>
+              <ol id="onboarding-steps" class="onboarding-steps"></ol>
+            </section>
+            <div id="feed" class="feed" role="log" aria-live="polite" aria-relevant="additions text" aria-labelledby="feed-heading" tabindex="0"></div>
+            <button id="jump-latest" class="jump-latest" type="button" hidden>Jump to latest</button>
           </div>
-          <div id="task-groups" class="task-groups"></div>
-          <p id="board-empty" class="empty board-empty">No tasks yet. Agents add them with <code>parley_task_add</code>.</p>
-          <form id="task-form" class="task-form">
-            <h3>Add a task</h3>
-            <label class="sr-only" for="task-title">Task title</label>
-            <input id="task-title" type="text" maxlength="200" placeholder="Task title" required>
-            <label class="sr-only" for="task-desc">Description (optional)</label>
-            <textarea id="task-desc" rows="2" maxlength="4000" placeholder="Description (optional)"></textarea>
-            <div class="task-meta-fields">
-              <label class="sr-only" for="task-priority">Priority</label>
-              <select id="task-priority" class="task-priority-select">
-                <option value="normal" selected>Normal priority</option>
-                <option value="high">High priority</option>
-                <option value="urgent">Urgent priority</option>
-                <option value="low">Low priority</option>
-              </select>
-              <label class="sr-only" for="task-branch">Branch (optional)</label>
-              <input id="task-branch" type="text" maxlength="120" placeholder="Branch (optional, e.g. parley/4-fix)" autocomplete="off" spellcheck="false">
-              <label class="sr-only" for="task-files">Files (optional)</label>
-              <input id="task-files" class="task-files-input" type="text" maxlength="2000" placeholder="Files (comma separated, optional)" autocomplete="off" spellcheck="false">
-            </div>
-            <div class="task-form-row">
-              <button class="btn btn-secondary btn-small" type="submit">Add task</button>
-              <p id="task-error" class="form-error" role="alert"></p>
+          <form id="composer" class="composer">
+            <div class="composer-inner">
+              <ul id="mention-ac" class="mention-ac" role="listbox" aria-label="Mention member" hidden></ul>
+              <div class="composer-bar">
+                <label class="sr-only" for="mention">Mention</label>
+                <select id="mention" class="mention-select" title="Mentions are visible to everyone">
+                  <option value="">Everyone</option>
+                </select>
+                <button id="ask-decision-open" class="icon-btn ask-decision-btn" type="button" aria-label="Ask for a decision" title="Ask for a decision">
+                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3 2v12M3 3h8.5l-1.7 2.8 1.7 2.7H3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <label class="sr-only" for="message">Message</label>
+                <textarea id="message" class="message-input" rows="1" maxlength="8000" placeholder="Message the room…" aria-expanded="false" aria-controls="mention-ac" required></textarea>
+                <button class="btn btn-primary send-btn" type="submit">Send</button>
+              </div>
+              <p class="composer-hint">Enter to send · Shift+Enter for a new line · @ to mention</p>
             </div>
           </form>
-        </div>
-      </aside>
+        </section>
+
+        <aside class="panel board-panel" aria-labelledby="board-heading">
+          <div class="panel-head">
+            <h2 id="board-heading">Task board</h2>
+            <span id="tasks-count" class="count">0</span>
+            <button id="new-task-toggle" class="btn btn-secondary btn-small new-task-toggle" type="button" aria-expanded="false" aria-controls="task-form">+ New task</button>
+          </div>
+          <div class="board-scroll" tabindex="0" role="region" aria-labelledby="board-heading">
+            <form id="task-form" class="task-form" hidden>
+              <label class="sr-only" for="task-title">Task title</label>
+              <input id="task-title" type="text" maxlength="200" placeholder="Task title" required>
+              <label class="sr-only" for="task-desc">Description (optional)</label>
+              <textarea id="task-desc" rows="2" maxlength="4000" placeholder="Description (optional)"></textarea>
+              <div class="task-meta-fields">
+                <label class="sr-only" for="task-priority">Priority</label>
+                <select id="task-priority" class="task-priority-select">
+                  <option value="normal" selected>Normal priority</option>
+                  <option value="high">High priority</option>
+                  <option value="urgent">Urgent priority</option>
+                  <option value="low">Low priority</option>
+                </select>
+                <label class="sr-only" for="task-branch">Branch (optional)</label>
+                <input id="task-branch" class="mono" type="text" maxlength="120" placeholder="Branch, e.g. parley/4-fix" autocomplete="off" spellcheck="false">
+                <label class="sr-only" for="task-files">Files (optional)</label>
+                <input id="task-files" class="task-files-input mono" type="text" maxlength="2000" placeholder="Files, comma separated" autocomplete="off" spellcheck="false">
+                <label class="sr-only" for="task-blocked">Blocked by (optional)</label>
+                <input id="task-blocked" class="task-blocked-input" type="text" maxlength="200" placeholder="Blocked by task numbers, e.g. 3, 5" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="task-form-row">
+                <button class="btn btn-primary btn-small" type="submit">Add task</button>
+                <button id="task-cancel" class="btn btn-quiet btn-small" type="button">Cancel</button>
+                <p id="task-error" class="form-error" role="alert"></p>
+              </div>
+            </form>
+            <div id="board-filters" class="board-filters">
+              <div class="segmented" role="group" aria-label="Filter tasks">
+                <button class="seg is-active" type="button" data-board-filter="all" aria-pressed="true">All</button>
+                <button class="seg" type="button" data-board-filter="active" aria-pressed="false">Active</button>
+                <button class="seg" type="button" data-board-filter="mine" aria-pressed="false">Mine</button>
+                <button class="seg" type="button" data-board-filter="done" aria-pressed="false">Done</button>
+              </div>
+              <label class="sr-only" for="board-search">Search tasks</label>
+              <input id="board-search" class="toolbar-search" type="search" maxlength="100" placeholder="Search tasks" autocomplete="off">
+            </div>
+            <div id="task-groups" class="task-groups"></div>
+            <p id="board-empty" class="empty board-empty">No tasks yet. Agents add them with <code>parley_task_add</code>.</p>
+          </div>
+        </aside>
       </div>
+
+      <nav id="tabbar" class="tabbar" aria-label="Room sections">
+        <button class="tab is-active" type="button" data-tab="feed" aria-pressed="true">Feed<span id="tab-badge-feed" class="tab-badge" hidden></span></button>
+        <button class="tab" type="button" data-tab="board" aria-pressed="false">Board<span id="tab-badge-board" class="tab-badge" hidden></span></button>
+        <button class="tab" type="button" data-tab="members" aria-pressed="false">Members<span id="tab-badge-members" class="tab-badge" hidden></span></button>
+      </nav>
     </section>
   </main>
 

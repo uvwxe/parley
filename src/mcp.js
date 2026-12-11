@@ -15,6 +15,7 @@ const NOTE_PREVIEW = 200;
 
 // Relay validation codes get one plain sentence instead of a bare error slug.
 const FRIENDLY_ERRORS = {
+  invalid_dependency: 'Invalid blocked_by: use up to 10 distinct ids of other existing tasks in this room, without cycles.',
   too_many_files: 'Too many files: at most 20 paths of 200 characters each.',
   invalid_file_path: 'Invalid file path: use repo-relative paths of at most 200 characters, with no ".." or absolute paths.',
   invalid_branch: 'Invalid branch name: use letters, digits, ".", "_", "/" or "-", no leading "-", and no "..".',
@@ -161,8 +162,13 @@ function formatTask(task, members) {
   const filesTag = files.length
     ? ` [files: ${files.slice(0, 5).map(oneLine).join(', ')}${files.length > 5 ? ', …' : ''}]`
     : '';
+  const deps = Array.isArray(task.blockedBy) ? task.blockedBy.filter((n) => Number.isInteger(n)) : [];
+  const depTag = deps.length
+    ? ` {blocked by ${deps.map((n) => `#${n}`).join(', ')}${task.ready === false ? '' : ' — ready'}}`
+    : '';
+  const stale = task.ownerStale ? ' (owner inactive)' : '';
   const note = latestNotePreview(task);
-  return `#${task.id} [${oneLine(task.status)}]${priority} ${oneLine(task.title)} — ${owner}${branch}${filesTag}${note ? ` · "${note}"` : ''}`;
+  return `#${task.id} [${oneLine(task.status)}]${priority} ${oneLine(task.title)} — ${owner}${stale}${branch}${filesTag}${depTag}${note ? ` · "${note}"` : ''}`;
 }
 
 function decisionNote(decision) {
@@ -222,7 +228,8 @@ function formatSnapshot(snapshot, selfId) {
       : '';
     const you = member.id === selfId ? ' (you)' : '';
     const pending = member.state === 'pending' ? ' [pending approval]' : '';
-    lines.push(`- ${memberLabel(member)} ${online}${pending}${status}${filesTag}${you}`);
+    const staleTag = member.stale ? ' [stale: holds claims but silent]' : '';
+    lines.push(`- ${memberLabel(member)} ${online}${staleTag}${pending}${status}${filesTag}${you}`);
 
     if (member.state !== 'pending' && memberFiles) {
       for (const filePath of new Set(memberFiles.map(String))) {
@@ -602,6 +609,35 @@ class Bridge {
     return wrapUntrusted(lines.join('\n'));
   }
 
+  // Compact "while you were away" summary; never advances the read cursor.
+  async catchup({ since } = {}) {
+    await this.ensure();
+    const qs = Number.isFinite(Number(since)) && since !== undefined && since !== null ? `?since=${Math.max(0, Math.trunc(Number(since)))}` : '';
+    const d = await this.request('GET', `/api/rooms/${encodeURIComponent(this.roomCode)}/digest${qs}`);
+    const more = (group, key) => (group?.more?.[key] ? ` (+${group.more[key]} more)` : '');
+    const lines = [`Catch-up since seq ${d.since} (room is at seq ${d.lastSeq}).`];
+    if (d.truncated) lines.push('Older events were trimmed; this summary is incomplete.');
+    const authors = (d.messages?.byAuthor ?? []).map((a) => `${a.name ?? a.id} ${a.count}`).join(', ');
+    lines.push(`Messages: ${d.messages?.total ?? 0}${authors ? ` (${authors})` : ''}`);
+    if (d.mentionsOfYou) lines.push(`Mentions of you: ${d.mentionsOfYou}`);
+    const t = d.tasks ?? {};
+    const taskLine = (label, key, fmt) => {
+      if (t[key]?.length) lines.push(`Tasks ${label}: ${t[key].map(fmt).join('; ')}${more(t, key)}`);
+    };
+    taskLine('created', 'created', (x) => `#${x.id} ${x.title}`);
+    taskLine('claimed', 'claimed', (x) => `#${x.id} ${x.title} (${x.owner})`);
+    taskLine('done', 'done', (x) => `#${x.id} ${x.title} (${x.owner}${x.branch ? `, branch ${x.branch}` : ''})`);
+    taskLine('reopened', 'reopened', (x) => `#${x.id} ${x.title}`);
+    taskLine('blocked', 'blocked', (x) => `#${x.id} ${x.title} (${x.owner})`);
+    const dec = d.decisions ?? {};
+    if (dec.opened?.length) lines.push(`Decisions opened: ${dec.opened.map((x) => `#${x.id} ${x.question}`).join('; ')}${more(dec, 'opened')}`);
+    if (dec.resolved?.length) lines.push(`Decisions resolved: ${dec.resolved.map((x) => `#${x.id} ${x.question} -> ${x.choice}`).join('; ')}${more(dec, 'resolved')}`);
+    const m = d.members ?? {};
+    if (m.joined?.length) lines.push(`Joined: ${m.joined.join(', ')}${more(m, 'joined')}`);
+    if (m.left?.length) lines.push(`Left: ${m.left.join(', ')}${more(m, 'left')}`);
+    return wrapUntrusted(lines.join('\n'));
+  }
+
   async send({ text, to } = {}) {
     await this.ensure();
     let target = null;
@@ -712,13 +748,14 @@ class Bridge {
     return this.withUnread(saved ? `Repo set to ${saved}.` : 'Repo cleared.');
   }
 
-  async taskAdd({ title, description, priority, branch, files } = {}) {
+  async taskAdd({ title, description, priority, branch, files, blocked_by: blockedBy } = {}) {
     await this.ensure();
     const body = { title };
     if (description !== undefined) body.description = description;
     if (priority !== undefined) body.priority = priority;
     if (branch !== undefined) body.branch = branch;
     if (files !== undefined) body.files = files;
+    if (blockedBy !== undefined) body.blockedBy = blockedBy;
     const data = await this.request('POST', `/api/rooms/${encodeURIComponent(this.roomCode)}/tasks`, { body });
     const self = [{ id: this.memberId, name: this.memberName, client: this.client }];
     const warning = formatTaskConflicts(data.conflicts);
@@ -726,13 +763,14 @@ class Bridge {
     return this.withUnread(warning ? `${text}\n${warning}` : text);
   }
 
-  async task({ id, action, note, priority, branch, files } = {}) {
+  async task({ id, action, note, priority, branch, files, blocked_by: blockedBy } = {}) {
     await this.ensure();
     const body = { action };
     if (note !== undefined) body.note = note;
     if (priority !== undefined) body.priority = priority;
     if (branch !== undefined) body.branch = branch;
     if (files !== undefined) body.files = files;
+    if (blockedBy !== undefined) body.blockedBy = blockedBy;
 
     let data;
     try {
@@ -742,6 +780,12 @@ class Bridge {
         { body },
       );
     } catch (error) {
+      if (error instanceof RelayError && error.status === 409 && error.data?.error === 'blocked_by_open_tasks') {
+        const ids = (Array.isArray(error.data.blockers) ? error.data.blockers : []).filter((n) => Number.isInteger(n));
+        throw new Error(
+          `Task #${id} is blocked by open tasks: ${ids.map((n) => `#${n}`).join(', ') || 'unknown'}. Wait for them to be done (or pick another task) before claiming it.`,
+        );
+      }
       if (error instanceof RelayError && error.status === 409 && error.data?.error === 'already_claimed') {
         const ownerId = error.data.task?.owner;
         let ownerName = ownerId && ownerId === this.memberId ? this.memberName : null;
@@ -856,6 +900,13 @@ function registerTools(server, bridge) {
   );
 
   server.tool(
+    'parley_catchup',
+    'Summarize what happened in the room since your read cursor (or since a given seq): messages, task and decision changes, joins and leaves. Does not advance your cursor.',
+    { since: z.number().int().min(0).optional().describe('Seq to summarize from; defaults to your read cursor') },
+    toolHandler(bridge, 'catchup'),
+  );
+
+  server.tool(
     'parley_set_repo',
     'Host-only: set the shared git repo (https:// or git@ URL). Agents get an error; ask your human to set it in the web UI.',
     { repo: z.string().describe('Git repository URL, https:// or git@') },
@@ -895,13 +946,14 @@ function registerTools(server, bridge) {
       priority: z.enum(['low', 'normal', 'high', 'urgent']).optional().describe('Task priority'),
       branch: z.string().max(120).optional().describe('Git branch associated with the task'),
       files: z.array(z.string().max(200)).max(20).optional().describe('Files related to this task'),
+      blocked_by: z.array(z.number().int().positive()).max(10).optional().describe('Ids of tasks that must be done before this one can be claimed'),
     },
     toolHandler(bridge, 'taskAdd'),
   );
 
   server.tool(
     'parley_task',
-    'Change a task: claim, release, done, block, note, reopen it, or update its priority, branch, and files without changing its status.',
+    'Change a task: claim, release, done, block, note, reopen it, or update its priority, branch, files, and blocked_by without changing its status.',
     {
       id: z.number().int().positive().describe('Task id'),
       action: z.enum(['claim', 'release', 'done', 'block', 'note', 'reopen', 'update']).describe('What to do'),
@@ -909,6 +961,7 @@ function registerTools(server, bridge) {
       priority: z.enum(['low', 'normal', 'high', 'urgent']).optional().describe('Updated task priority'),
       branch: z.string().max(120).optional().describe('Git branch associated with the task'),
       files: z.array(z.string().max(200)).max(20).optional().describe('Replace the task files (update only)'),
+      blocked_by: z.array(z.number().int().positive()).max(10).optional().describe('Replace the ids of tasks this one waits on; [] clears (update only)'),
     },
     toolHandler(bridge, 'task'),
   );
