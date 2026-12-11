@@ -110,6 +110,14 @@ const snippetClaudeSection = document.getElementById("snippet-claude-section");
 const snippetCodexSection = document.getElementById("snippet-codex-section");
 const snippetCursorSection = document.getElementById("snippet-cursor-section");
 const snippetAgentSection = document.getElementById("snippet-agent-section");
+const snippetGenericSection = document.getElementById("snippet-generic-section");
+const snippetGenericTitle = document.getElementById("snippet-generic-title");
+const snippetGenericNote = document.getElementById("snippet-generic-note");
+const snippetGenericMcp = document.getElementById("snippet-generic-mcp");
+const snippetGenericHooksSub = document.getElementById("snippet-generic-hooks-sub");
+const snippetGenericHooksNote = document.getElementById("snippet-generic-hooks-note");
+const snippetGenericHooksPre = document.getElementById("snippet-generic-hooks-pre");
+const snippetGenericHooks = document.getElementById("snippet-generic-hooks");
 const snippetClaude = document.getElementById("snippet-claude");
 const snippetCodexToml = document.getElementById("snippet-codex-toml");
 const snippetClaudeHooks = document.getElementById("snippet-claude-hooks");
@@ -126,6 +134,8 @@ const copyCursorButton = document.getElementById("copy-cursor");
 const copyAgentUrlButton = document.getElementById("copy-agent-url");
 const copyAgentHeaderButton = document.getElementById("copy-agent-header");
 const copyAgentHookButton = document.getElementById("copy-agent-hook");
+const copyGenericMcpButton = document.getElementById("copy-generic-mcp");
+const copyGenericHooksButton = document.getElementById("copy-generic-hooks");
 const dialogTell = document.getElementById("dialog-tell");
 const dialogTellText = document.getElementById("dialog-tell-text");
 const copyTellButton = document.getElementById("copy-tell");
@@ -158,11 +168,351 @@ const tabBadgeBoard = document.getElementById("tab-badge-board");
 const tabBadgeMembers = document.getElementById("tab-badge-members");
 const formPark = document.getElementById("form-park");
 
+function hookEndpointUrl(params) {
+  const query = new URLSearchParams({ room: state.code || "", ...params });
+  return `${location.origin}/api/hook?${query.toString()}`;
+}
+
+function renderNoteParts(container, parts) {
+  if (!container) return;
+  const nodes = [];
+  for (const part of parts || []) {
+    if (typeof part === "string") {
+      nodes.push(document.createTextNode(part));
+    } else if (part && part.strong) {
+      nodes.push(el("strong", "", part.strong));
+    } else if (part && part.code) {
+      nodes.push(el("code", "inline-code", part.code));
+    }
+  }
+  container.replaceChildren(...nodes);
+}
+
 const AGENT_INSTRUCTION = "Join the parley room and coordinate with my partner.";
 const SEAT_CLIENTS = {
   "claude-code": { suffix: "claude", label: "Claude Code" },
   codex: { suffix: "codex", label: "Codex" },
   cursor: { suffix: "cursor", label: "Cursor / Windsurf" },
+  opencode: {
+    suffix: "opencode",
+    label: "OpenCode",
+    mcpNote: [
+      { strong: "Personal config only — never commit it." },
+      " Merge into ",
+      { code: "~/.config/opencode/opencode.json" },
+      " (Windows: ",
+      { code: "%USERPROFILE%\\.config\\opencode\\opencode.json" },
+      ").",
+    ],
+    mcpSnippet(url, key) {
+      return JSON.stringify(
+        {
+          $schema: "https://opencode.ai/config.json",
+          mcp: {
+            servers: {
+              parley: {
+                type: "remote",
+                url,
+                oauth: false,
+                headers: {
+                  Authorization: `Bearer ${key}`,
+                },
+              },
+            },
+          },
+        },
+        null,
+        2,
+      );
+    },
+    hooksNote: [
+      { strong: "Optional live updates." },
+      " Save this V2 plugin as ",
+      { code: "~/.config/opencode/plugins/parley.ts" },
+      " (Windows: ",
+      { code: "%USERPROFILE%\\.config\\opencode\\plugins\\parley.ts" },
+      "). Personal config — never commit.",
+    ],
+    hooksSnippet(key) {
+      const url = hookEndpointUrl({ format: "text" });
+      return [
+        `import { Plugin } from "@opencode/plugin";`,
+        ``,
+        `export default Plugin.define({`,
+        `  id: "parley",`,
+        `  setup(ctx) {`,
+        `    ctx.session.hook("context", async (event) => {`,
+        `      try {`,
+        `        const res = await fetch(${JSON.stringify(url)}, {`,
+        `          headers: { Authorization: ${JSON.stringify(`Bearer ${key}`)} },`,
+        `          signal: AbortSignal.timeout(5000),`,
+        `        });`,
+        `        const text = res.ok ? (await res.text()).trim() : "";`,
+        `        if (text) event.system.push({ type: "text", text });`,
+        `      } catch {}`,
+        `    });`,
+        `  },`,
+        `});`,
+      ].join("\n");
+    },
+  },
+  "oh-my-pi": {
+    suffix: "omp",
+    label: "Oh My Pi",
+    mcpNote: [
+      { strong: "Personal config only — never commit it." },
+      " Merge into ",
+      { code: "~/.omp/agent/mcp.json" },
+      " (Windows: ",
+      { code: "%USERPROFILE%\\.omp\\agent\\mcp.json" },
+      ").",
+    ],
+    mcpSnippet(url, key) {
+      return JSON.stringify(
+        {
+          mcpServers: {
+            parley: {
+              type: "http",
+              url,
+              headers: {
+                Authorization: `Bearer ${key}`,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      );
+    },
+    hooksNote: [
+      { strong: "Optional live updates." },
+      " Save as ",
+      { code: "~/.omp/agent/extensions/parley.js" },
+      " (Windows: ",
+      { code: "%USERPROFILE%\\.omp\\agent\\extensions\\parley.js" },
+      "). Personal config — never commit.",
+    ],
+    hooksSnippet(key) {
+      const url = hookEndpointUrl({ format: "text" });
+      return [
+        `export default function (pi) {`,
+        `  pi.on("tool_result", async () => {`,
+        `    try {`,
+        `      const res = await fetch(${JSON.stringify(url)}, {`,
+        `        headers: { Authorization: ${JSON.stringify(`Bearer ${key}`)} },`,
+        `        signal: AbortSignal.timeout(5000),`,
+        `      });`,
+        `      const text = res.ok ? (await res.text()).trim() : "";`,
+        `      if (text) return { additionalContext: text };`,
+        `    } catch {}`,
+        `  });`,
+        `}`,
+      ].join("\n");
+    },
+  },
+  cline: {
+    suffix: "cline",
+    label: "Cline",
+    mcpNote: [
+      { strong: "Personal config only — never commit it." },
+      " Merge into ",
+      { code: "cline_mcp_settings.json" },
+      ": VS Code (",
+      { code: "saoudrizwan.claude-dev/settings/cline_mcp_settings.json" },
+      ") or Cline CLI (",
+      { code: "~/.cline/data/settings/cline_mcp_settings.json" },
+      ", Windows ",
+      { code: "%USERPROFILE%\\.cline\\data\\settings\\cline_mcp_settings.json" },
+      ").",
+    ],
+    mcpSnippet(url, key) {
+      return JSON.stringify(
+        {
+          mcpServers: {
+            parley: {
+              type: "streamableHttp",
+              url,
+              headers: {
+                Authorization: `Bearer ${key}`,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      );
+    },
+    hooksNote: [
+      { strong: "Optional live updates." },
+      " Personal hook scripts — never commit. macOS/Linux: save extensionless ",
+      { code: "~/Documents/Cline/Hooks/UserPromptSubmit" },
+      " and ",
+      { code: "PostToolUse" },
+      " (",
+      { code: "chmod +x" },
+      "). Windows (VS Code ignores extensionless hooks): save ",
+      { code: "%USERPROFILE%\\Documents\\Cline\\Hooks\\UserPromptSubmit.ps1" },
+      " and ",
+      { code: "PostToolUse.ps1" },
+      ".",
+    ],
+    hooksSnippet(key) {
+      const promptUrl = hookEndpointUrl({ event: "UserPromptSubmit", format: "cline" });
+      const toolUrl = hookEndpointUrl({ event: "PostToolUse", format: "cline" });
+      return [
+        `#!/usr/bin/env sh`,
+        `# macOS / Linux: ~/Documents/Cline/Hooks/UserPromptSubmit (chmod +x)`,
+        `out=$(curl -s -m 5 -H "Authorization: Bearer ${key}" "${promptUrl}")`,
+        `if [ -n "$out" ]; then printf '%s\\n' "$out"; else printf '{"cancel":false}\\n'; fi`,
+        `# For ~/Documents/Cline/Hooks/PostToolUse, replace URL with:`,
+        `# ${toolUrl}`,
+        ``,
+        `# Windows PowerShell: %USERPROFILE%\\Documents\\Cline\\Hooks\\UserPromptSubmit.ps1`,
+        `$out = curl.exe -s -m 5 -H "Authorization: Bearer ${key}" "${promptUrl}"`,
+        `if ($out) { Write-Output $out } else { Write-Output '{"cancel":false}' }`,
+        `# For PostToolUse.ps1, replace URL with: ${toolUrl}`,
+      ].join("\n");
+    },
+  },
+  "gemini-cli": {
+    suffix: "gemini",
+    label: "Gemini CLI",
+    mcpNote: [
+      { strong: "Personal config only — never commit it." },
+      " Merge into ",
+      { code: "~/.gemini/settings.json" },
+      " (Windows: ",
+      { code: "%USERPROFILE%\\.gemini\\settings.json" },
+      ").",
+    ],
+    mcpSnippet(url, key) {
+      return JSON.stringify(
+        {
+          mcpServers: {
+            parley: {
+              httpUrl: url,
+              headers: {
+                Authorization: `Bearer ${key}`,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      );
+    },
+    hooksNote(key) {
+      const winUrl = hookEndpointUrl({ event: "BeforeAgent" });
+      return [
+        { strong: "Optional live updates." },
+        " Merge into ",
+        { code: "~/.gemini/settings.json" },
+        " (personal — never commit). Gemini CLI requires valid JSON on stdout even when empty. On Windows PowerShell, use ",
+        {
+          code: `$out = curl.exe -s -m 5 -H 'Authorization: Bearer ${key}' '${winUrl}'; if ($out) { $out } else { '{}' }`,
+        },
+        " (and ",
+        { code: "event=AfterTool" },
+        " for ",
+        { code: "AfterTool" },
+        ").",
+      ];
+    },
+    hooksSnippet(key) {
+      const cmd = (event) => {
+        const url = hookEndpointUrl({ event });
+        return `sh -c 'out=$(curl -s -m 5 -H "Authorization: Bearer ${key}" "${url}"); if [ -n "$out" ]; then printf "%s\\n" "$out"; else printf "{}\\n"; fi'`;
+      };
+      return JSON.stringify(
+        {
+          hooks: {
+            BeforeAgent: [{ hooks: [{ type: "command", command: cmd("BeforeAgent") }] }],
+            AfterTool: [{ matcher: "*", hooks: [{ type: "command", command: cmd("AfterTool") }] }],
+          },
+        },
+        null,
+        2,
+      );
+    },
+  },
+  "kilo-code": {
+    suffix: "kilo",
+    label: "Kilo Code",
+    mcpNote: [
+      { strong: "Personal config only — never commit it." },
+      " Merge into ",
+      { code: "~/.config/kilo/kilo.json" },
+      " (Windows: ",
+      { code: "%USERPROFILE%\\.config\\kilo\\kilo.json" },
+      ").",
+    ],
+    mcpSnippet(url, key) {
+      return JSON.stringify(
+        {
+          mcp: {
+            parley: {
+              type: "remote",
+              url,
+              oauth: false,
+              headers: {
+                Authorization: `Bearer ${key}`,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      );
+    },
+    hooksNote: [
+      { strong: "Optional live updates." },
+      " Save as ",
+      { code: "~/.config/kilo/plugin/parley.js" },
+      " (Windows: ",
+      { code: "%USERPROFILE%\\.config\\kilo\\plugin\\parley.js" },
+      "). Personal config — never commit.",
+    ],
+    hooksSnippet(key) {
+      const url = hookEndpointUrl({ format: "text" });
+      return [
+        `export const ParleyPlugin = async () => ({`,
+        `  "tool.execute.after": async (_input, output) => {`,
+        `    try {`,
+        `      const res = await fetch(${JSON.stringify(url)}, {`,
+        `        headers: { Authorization: ${JSON.stringify(`Bearer ${key}`)} },`,
+        `        signal: AbortSignal.timeout(5000),`,
+        `      });`,
+        `      const text = res.ok ? (await res.text()).trim() : "";`,
+        `      if (text) output.output = output.output ? \`\${output.output}\\n\\n\${text}\` : text;`,
+        `    } catch {}`,
+        `  },`,
+        `});`,
+      ].join("\n");
+    },
+  },
+  continue: {
+    suffix: "continue",
+    label: "Continue",
+    mcpNote: [
+      { strong: "Personal config only — never commit it." },
+      " Add to ",
+      { code: "~/.continue/config.yaml" },
+      " (Windows: ",
+      { code: "%USERPROFILE%\\.continue\\config.yaml" },
+      "). Continue relies on MCP unread notices for updates (no working hooks yet).",
+    ],
+    mcpSnippet(url, key) {
+      return [
+        "mcpServers:",
+        "  - name: parley",
+        "    type: streamable-http",
+        `    url: ${url}`,
+        "    requestOptions:",
+        "      headers:",
+        `        Authorization: Bearer ${key}`,
+      ].join("\n");
+    },
+  },
   agent: { suffix: "agent", label: "Other MCP" },
 };
 
@@ -852,6 +1202,16 @@ function cursorMcpConfig(url, key) {
   );
 }
 
+function clearGenericSnippets() {
+  if (snippetGenericTitle) snippetGenericTitle.textContent = "";
+  if (snippetGenericNote) snippetGenericNote.replaceChildren();
+  if (snippetGenericMcp) snippetGenericMcp.textContent = "";
+  if (snippetGenericHooksSub) snippetGenericHooksSub.hidden = true;
+  if (snippetGenericHooksPre) snippetGenericHooksPre.hidden = true;
+  if (snippetGenericHooksNote) snippetGenericHooksNote.replaceChildren();
+  if (snippetGenericHooks) snippetGenericHooks.textContent = "";
+}
+
 function clearSetupSnippets() {
   snippetClaude.textContent = "";
   snippetCodexToml.textContent = "";
@@ -861,6 +1221,7 @@ function clearSetupSnippets() {
   snippetAgentUrl.textContent = "";
   snippetAgentHeader.textContent = "";
   snippetAgentHook.textContent = "";
+  clearGenericSnippets();
 }
 
 function renderConnectCode() {
@@ -968,6 +1329,8 @@ function updateSetup() {
   renderConnectCode();
   const seat = connectSeat;
   const client = seat ? seat.client : null;
+  const spec = client ? SEAT_CLIENTS[client] : null;
+  const isGeneric = Boolean(seat && spec && spec.mcpSnippet);
   if (seatSnippetName) {
     seatSnippetName.hidden = !seat;
     seatSnippetName.textContent = seat
@@ -978,6 +1341,7 @@ function updateSetup() {
   snippetCodexSection.hidden = !seat || client !== "codex";
   if (snippetCursorSection) snippetCursorSection.hidden = !seat || client !== "cursor";
   snippetAgentSection.hidden = !seat || client !== "agent";
+  if (snippetGenericSection) snippetGenericSection.hidden = !isGeneric;
   dialogTell.hidden = !seat;
   dialogTellText.textContent = seat ? `Then tell your agent: "${AGENT_INSTRUCTION}"` : "";
   if (!seat) {
@@ -987,16 +1351,44 @@ function updateSetup() {
 
   const url = connectUrl(seat.name, client);
   if (client === "claude-code") {
+    clearGenericSnippets();
     snippetClaude.textContent =
       `claude mcp add --transport http parley "${url}" --header "Authorization: Bearer ${seat.key}"`;
     snippetClaudeHooks.textContent = claudeHooksConfig(seat.key);
   } else if (client === "codex") {
+    clearGenericSnippets();
     snippetCodexToml.textContent =
       `[mcp_servers.parley]\nurl = "${url}"\nhttp_headers = { Authorization = "Bearer ${seat.key}" }`;
     snippetCodexHooks.textContent = codexHooksConfig(seat.key);
   } else if (client === "cursor") {
+    clearGenericSnippets();
     if (snippetCursor) snippetCursor.textContent = cursorMcpConfig(url, seat.key);
+  } else if (isGeneric) {
+    if (snippetGenericTitle) snippetGenericTitle.textContent = spec.label;
+    if (copyGenericMcpButton) copyGenericMcpButton.setAttribute("aria-label", `Copy ${spec.label} setup`);
+    if (copyGenericHooksButton) {
+      copyGenericHooksButton.setAttribute("aria-label", `Copy ${spec.label} live updates config`);
+    }
+    if (snippetGenericNote) {
+      const noteParts = typeof spec.mcpNote === "function" ? spec.mcpNote(seat.key) : spec.mcpNote;
+      renderNoteParts(snippetGenericNote, noteParts);
+    }
+    if (snippetGenericMcp) snippetGenericMcp.textContent = spec.mcpSnippet(url, seat.key);
+    const hasHooks = Boolean(spec.hooksSnippet);
+    if (snippetGenericHooksSub) snippetGenericHooksSub.hidden = !hasHooks;
+    if (snippetGenericHooksPre) snippetGenericHooksPre.hidden = !hasHooks;
+    if (hasHooks) {
+      if (snippetGenericHooksNote) {
+        const hooksParts = typeof spec.hooksNote === "function" ? spec.hooksNote(seat.key) : spec.hooksNote;
+        renderNoteParts(snippetGenericHooksNote, hooksParts);
+      }
+      if (snippetGenericHooks) snippetGenericHooks.textContent = spec.hooksSnippet(seat.key);
+    } else {
+      if (snippetGenericHooksNote) snippetGenericHooksNote.replaceChildren();
+      if (snippetGenericHooks) snippetGenericHooks.textContent = "";
+    }
   } else {
+    clearGenericSnippets();
     snippetAgentUrl.textContent = url;
     snippetAgentHeader.textContent = `Authorization: Bearer ${seat.key}`;
     snippetAgentHook.textContent = hookCommand(seat.key, "UserPromptSubmit");
@@ -5267,6 +5659,16 @@ function bindEvents() {
   copyAgentHookButton.addEventListener("click", () => {
     void copyToClipboard(snippetAgentHook.textContent, copyAgentHookButton);
   });
+  if (copyGenericMcpButton) {
+    copyGenericMcpButton.addEventListener("click", () => {
+      void copyToClipboard(snippetGenericMcp.textContent, copyGenericMcpButton);
+    });
+  }
+  if (copyGenericHooksButton) {
+    copyGenericHooksButton.addEventListener("click", () => {
+      void copyToClipboard(snippetGenericHooks.textContent, copyGenericHooksButton);
+    });
+  }
   copyTellButton.addEventListener("click", () => {
     void copyToClipboard(AGENT_INSTRUCTION, copyTellButton);
   });

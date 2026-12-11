@@ -43,8 +43,11 @@ async function makeRoom(base) {
   return { code, join, invite };
 }
 
-const hook = (base, code, key, event = 'UserPromptSubmit', method = 'GET') =>
-  fetch(`${base}/api/hook?room=${code}&key=${key}&client=claude-code&event=${event}`, { method });
+const hook = (base, code, key, event = 'UserPromptSubmit', method = 'GET', format) =>
+  fetch(
+    `${base}/api/hook?room=${code}&key=${key}&client=claude-code&event=${event}${format !== undefined ? `&format=${format}` : ''}`,
+    { method },
+  );
 
 test('hook injects partner messages once, excludes own, never leaks the token', async (t) => {
   const base = await startRelay(t);
@@ -121,4 +124,83 @@ test('bridge tool results carry an unread notice that read clears', async (t) =>
 
   assert.match(await bridge.read(), /ping from bob/);
   assert.doesNotMatch(await bridge.status({ status: 'done' }), /📬/);
+});
+
+test('hook format=text returns plain text, excludes own, never leaks tokens, advances cursor, and returns empty 200 on bad auth', async (t) => {
+  const base = await startRelay(t);
+  const { code, join } = await makeRoom(base);
+  const tokenA = await join('alice');
+  const tokenB = await join('bob');
+
+  await api(base, `/api/rooms/${code}/messages`, { token: tokenB, body: { text: 'bob says hi' } });
+
+  const res = await hook(base, code, tokenA, 'UserPromptSubmit', 'GET', 'text');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  const text = await res.text();
+  assert.ok(!text.includes(tokenA) && !text.includes(tokenB));
+  assert.match(text, /bob.*bob says hi/);
+
+  const second = await hook(base, code, tokenA, 'UserPromptSubmit', 'GET', 'text');
+  assert.equal(second.status, 200);
+  assert.equal(await second.text(), '');
+
+  await api(base, `/api/rooms/${code}/messages`, { token: tokenA, body: { text: 'alice own' } });
+  const own = await hook(base, code, tokenA, 'UserPromptSubmit', 'GET', 'text');
+  assert.equal(own.status, 200);
+  assert.equal(await own.text(), '');
+
+  await api(base, `/api/rooms/${code}/messages`, { token: tokenB, body: { text: 'bob bearer text' } });
+  const bearerRes = await fetch(`${base}/api/hook?room=${code}&event=UserPromptSubmit&format=text`, {
+    headers: { authorization: `Bearer ${tokenA}` },
+  });
+  assert.equal(bearerRes.status, 200);
+  assert.equal(bearerRes.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.match(await bearerRes.text(), /bob.*bob bearer text/);
+
+  await api(base, `/api/rooms/${code}/messages`, { token: tokenB, body: { text: 'bob fallback' } });
+  const bogus = await hook(base, code, tokenA, 'UserPromptSubmit', 'GET', 'bogus');
+  assert.equal(bogus.status, 200);
+  assert.equal(JSON.parse(await bogus.text()).hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+
+  for (const [room, key] of [[code, 'f'.repeat(32)], ['NOPE22', tokenA], [code, '']]) {
+    const bad = await hook(base, room, key, 'UserPromptSubmit', 'GET', 'text');
+    assert.equal(bad.status, 200);
+    assert.equal(await bad.text(), '');
+  }
+});
+
+test('hook format=cline returns cline JSON shape, excludes own, and returns empty 200 on bad auth', async (t) => {
+  const base = await startRelay(t);
+  const { code, join } = await makeRoom(base);
+  const tokenA = await join('alice');
+  const tokenB = await join('bob');
+
+  await api(base, `/api/rooms/${code}/messages`, { token: tokenB, body: { text: 'bob says hi' } });
+
+  const res = await hook(base, code, tokenA, 'UserPromptSubmit', 'GET', 'cline');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/json; charset=utf-8');
+  const raw = await res.text();
+  assert.ok(!raw.includes(tokenA) && !raw.includes(tokenB));
+  const out = JSON.parse(raw);
+  assert.equal(out.cancel, false);
+  assert.equal(out.errorMessage, '');
+  assert.match(out.contextModification, /bob.*bob says hi/);
+
+  const second = await hook(base, code, tokenA, 'UserPromptSubmit', 'GET', 'cline');
+  assert.equal(second.status, 200);
+  assert.equal(await second.text(), '');
+
+  await api(base, `/api/rooms/${code}/messages`, { token: tokenA, body: { text: 'alice own' } });
+  const own = await hook(base, code, tokenA, 'UserPromptSubmit', 'GET', 'cline');
+  assert.equal(own.status, 200);
+  assert.equal(await own.text(), '');
+
+  for (const [room, key] of [[code, 'f'.repeat(32)], ['NOPE22', tokenA], [code, '']]) {
+    const bad = await hook(base, room, key, 'UserPromptSubmit', 'GET', 'cline');
+    assert.equal(bad.status, 200);
+    assert.equal(await bad.text(), '');
+  }
 });

@@ -547,6 +547,7 @@ function handleHook(req, res, store, url, context) {
   const query = url.searchParams;
   const rawEvent = query.get('event') ?? '';
   const eventName = /^[A-Za-z]{1,40}$/.test(rawEvent) ? rawEvent : 'UserPromptSubmit';
+  const format = query.get('format') ?? '';
 
   let text = '';
   try {
@@ -576,6 +577,19 @@ function handleHook(req, res, store, url, context) {
   if (!text) {
     res.writeHead(200);
     res.end();
+    return;
+  }
+  if (format === 'text') {
+    res.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Length': Buffer.byteLength(text),
+      'Cache-Control': 'no-store',
+    });
+    res.end(text);
+    return;
+  }
+  if (format === 'cline') {
+    sendJson(res, 200, { cancel: false, contextModification: text, errorMessage: '' });
     return;
   }
   sendJson(res, 200, { hookSpecificOutput: { hookEventName: eventName, additionalContext: text } });

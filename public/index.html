@@ -312,6 +312,12 @@
             <button class="seat-client is-active" type="button" data-client="claude-code" aria-pressed="true">Claude Code</button>
             <button class="seat-client" type="button" data-client="codex" aria-pressed="false">Codex</button>
             <button class="seat-client" type="button" data-client="cursor" aria-pressed="false">Cursor / Windsurf</button>
+            <button class="seat-client" type="button" data-client="opencode" aria-pressed="false">OpenCode</button>
+            <button class="seat-client" type="button" data-client="oh-my-pi" aria-pressed="false">Oh My Pi</button>
+            <button class="seat-client" type="button" data-client="cline" aria-pressed="false">Cline</button>
+            <button class="seat-client" type="button" data-client="gemini-cli" aria-pressed="false">Gemini CLI</button>
+            <button class="seat-client" type="button" data-client="kilo-code" aria-pressed="false">Kilo Code</button>
+            <button class="seat-client" type="button" data-client="continue" aria-pressed="false">Continue</button>
             <button class="seat-client" type="button" data-client="agent" aria-pressed="false">Other MCP</button>
           </div>
           <div class="seat-row">
@@ -379,6 +385,20 @@
             <button id="copy-agent-hook" class="btn btn-quiet btn-small" type="button" aria-label="Copy hook command">Copy</button>
           </div>
           <pre><code id="snippet-agent-hook"></code></pre>
+        </section>
+
+        <section id="snippet-generic-section" class="snippet" hidden>
+          <div class="snippet-head">
+            <h3 id="snippet-generic-title"></h3>
+            <button id="copy-generic-mcp" class="btn btn-quiet btn-small" type="button">Copy</button>
+          </div>
+          <p id="snippet-generic-note"></p>
+          <pre><code id="snippet-generic-mcp"></code></pre>
+          <div id="snippet-generic-hooks-sub" class="snippet-sub" hidden>
+            <p id="snippet-generic-hooks-note"></p>
+            <button id="copy-generic-hooks" class="btn btn-quiet btn-small" type="button">Copy</button>
+          </div>
+          <pre id="snippet-generic-hooks-pre" hidden><code id="snippet-generic-hooks"></code></pre>
         </section>
 
         <div id="dialog-tell" class="dialog-tell" hidden>
