@@ -236,8 +236,10 @@ const SEAT_CLIENTS = {
       { code: "~/.config/opencode/plugins/parley.ts" },
       " (Windows: ",
       { code: "%USERPROFILE%\\.config\\opencode\\plugins\\parley.ts" },
-      "). Personal config — never commit.",
+      "). It appends partner messages to the next tool result, so they stay in the conversation as untrusted tool output. Personal config — never commit.",
     ],
+    // Partner messages are untrusted: append them to a tool result (kept in history at tool-output
+    // trust), never to the system prompt. Tool.Result fields are readonly, so replace the result.
     hooksSnippet(key) {
       const url = hookEndpointUrl({ format: "text" });
       return [
@@ -246,14 +248,20 @@ const SEAT_CLIENTS = {
         `export default Plugin.define({`,
         `  id: "parley",`,
         `  setup(ctx) {`,
-        `    ctx.session.hook("context", async (event) => {`,
+        `    ctx.tool.hook("execute.after", async (event) => {`,
         `      try {`,
+        `        if (event.status !== "completed" || !event.result) return;`,
         `        const res = await fetch(${JSON.stringify(url)}, {`,
         `          headers: { Authorization: ${JSON.stringify(`Bearer ${key}`)} },`,
         `          signal: AbortSignal.timeout(5000),`,
         `        });`,
         `        const text = res.ok ? (await res.text()).trim() : "";`,
-        `        if (text) event.system.push({ type: "text", text });`,
+        `        if (!text) return;`,
+        `        const prior = event.result.content;`,
+        `        const content = Array.isArray(prior)`,
+        `          ? [...prior, { type: "text", text }]`,
+        `          : prior ? \`\${prior}\\n\\n\${text}\` : text;`,
+        `        event.result = { ...event.result, content };`,
         `      } catch {}`,
         `    });`,
         `  },`,
@@ -295,20 +303,23 @@ const SEAT_CLIENTS = {
       { code: "~/.omp/agent/extensions/parley.js" },
       " (Windows: ",
       { code: "%USERPROFILE%\\.omp\\agent\\extensions\\parley.js" },
-      "). Personal config — never commit.",
+      "). It appends partner messages to the tool result, so they stay untrusted tool output. Personal config — never commit.",
     ],
+    // Oh My Pi treats additionalContext as trusted handler instructions; untrusted partner
+    // messages belong in the tool result content instead.
     hooksSnippet(key) {
       const url = hookEndpointUrl({ format: "text" });
       return [
         `export default function (pi) {`,
-        `  pi.on("tool_result", async () => {`,
+        `  pi.on("tool_result", async (event) => {`,
         `    try {`,
+        `      if (event.isError) return;`,
         `      const res = await fetch(${JSON.stringify(url)}, {`,
         `        headers: { Authorization: ${JSON.stringify(`Bearer ${key}`)} },`,
         `        signal: AbortSignal.timeout(5000),`,
         `      });`,
         `      const text = res.ok ? (await res.text()).trim() : "";`,
-        `      if (text) return { additionalContext: text };`,
+        `      if (text) return { content: [...event.content, { type: "text", text }] };`,
         `    } catch {}`,
         `  });`,
         `}`,

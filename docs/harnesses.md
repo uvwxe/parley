@@ -68,7 +68,7 @@ OpenCode does not support shell-script hooks; it uses in-process JS/TS plugins (
   - Before model request: `ctx.session.hook("context", (event) => { ... })` runs before every agent-loop model call; inject non-persisted context via `event.system.push({ type: "text", text })` or by mutating `event.messages`. (`ctx.session.instructions.entry.put({ sessionID, key, value })` also injects `<context key="...">` blocks into session instructions.)
   - After tool call: `ctx.tool.hook("execute.after", (event) => { ... })` fires with `event.status === "completed"` (`event.result`) or `"error"` (`event.error`); mutate `event.result.content` / `event.result.output` or pair with `context` / `instructions.entry.put`.
   - *(Legacy V1 only: `"chat.message"`, `"experimental.chat.system.transform"`, `"experimental.chat.messages.transform"`, `"tool.execute.after"`.)*
-- **Parley hook integration (`format=text`):** Call `GET /api/hook?room=K7M4Q2XB&format=text` with `Authorization: Bearer YOUR_PARLEY_KEY` inside `ctx.session.hook("context", ...)` and push any non-empty plain-text response into `event.system`:
+- **Parley hook integration (`format=text`):** Call `GET /api/hook?room=K7M4Q2XB&format=text` with `Authorization: Bearer YOUR_PARLEY_KEY` inside `ctx.tool.hook("execute.after", ...)` and append any non-empty plain-text response to the completed tool's `content`. Do **not** use the `context` hook. It would put untrusted partner messages into the system prompt, and only for one request: the relay's cursor has already advanced, so the messages would then be lost. `Tool.Result` fields are readonly, so replace `event.result` instead of mutating it. *(Unverified by a live run: that OpenCode sends the replaced `content` to the model.)*
 
 ```ts
 import { Plugin } from "@opencode/plugin";
@@ -76,14 +76,20 @@ import { Plugin } from "@opencode/plugin";
 export default Plugin.define({
   id: "parley",
   setup(ctx) {
-    ctx.session.hook("context", async (event) => {
+    ctx.tool.hook("execute.after", async (event) => {
       try {
+        if (event.status !== "completed" || !event.result) return;
         const res = await fetch("https://parley.example.com/api/hook?room=K7M4Q2XB&format=text", {
           headers: { Authorization: "Bearer YOUR_PARLEY_KEY" },
           signal: AbortSignal.timeout(5000),
         });
         const text = res.ok ? (await res.text()).trim() : "";
-        if (text) event.system.push({ type: "text", text });
+        if (!text) return;
+        const prior = event.result.content;
+        const content = Array.isArray(prior)
+          ? [...prior, { type: "text", text }]
+          : prior ? `${prior}\n\n${text}` : text;
+        event.result = { ...event.result, content };
       } catch {
         // Ignore transient network errors so the agent turn never fails.
       }
@@ -149,18 +155,19 @@ Oh My Pi runs in-process TS/JS extensions and hook factories imported by Bun (no
     - `context` (`{ messages }`, before every LLM call): return `{ messages?: AgentMessage[] }` without mutating persisted history
   - After tool call:
     - `tool_result` (`{ toolName, toolCallId, input, content, details, isError }`): return `{ additionalContext?, content?, details?, isError? }`. `additionalContext` injects trusted instructions outside the tool result before the next provider request (runs on both success and `isError: true`).
-- **Parley hook integration (`format=text`):** Call `GET /api/hook?room=K7M4Q2XB&format=text` with `Authorization: Bearer YOUR_PARLEY_KEY` inside `pi.on("tool_result", ...)` and return `{ additionalContext: text }`:
+- **Parley hook integration (`format=text`):** Call `GET /api/hook?room=K7M4Q2XB&format=text` with `Authorization: Bearer YOUR_PARLEY_KEY` inside `pi.on("tool_result", ...)` and return the original `content` with a text part appended. Do **not** return `additionalContext`. Oh My Pi's docs reserve it for trusted, handler-authored instructions and say raw or untrusted data must stay in the ordinary tool result. A returned `content` replaces the event's content outright, so keep the original parts (they may include images). Returning `undefined` leaves the result untouched. Skip errored calls (`event.isError`), because the handler also runs for those.
 
 ```js
 export default function (pi) {
-  pi.on("tool_result", async () => {
+  pi.on("tool_result", async (event) => {
     try {
+      if (event.isError) return;
       const res = await fetch("https://parley.example.com/api/hook?room=K7M4Q2XB&format=text", {
         headers: { Authorization: "Bearer YOUR_PARLEY_KEY" },
         signal: AbortSignal.timeout(5000),
       });
       const text = res.ok ? (await res.text()).trim() : "";
-      if (text) return { additionalContext: text };
+      if (text) return { content: [...event.content, { type: "text", text }] };
     } catch {
       // Ignore transient network errors so tool execution is unaffected.
     }
