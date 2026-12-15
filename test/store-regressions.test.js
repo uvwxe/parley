@@ -164,7 +164,7 @@ test('nextTaskId is monotonic across trimTasks and a restart', (t) => {
   assert.equal(fifth.id, 5, 'nextTaskId persists across a restart');
 });
 
-test('nextTaskId accounts for tasks retired before wave 4 that survive only in events', (t) => {
+test('nextTaskId accounts for tasks retired before ids were persisted that survive only in events', (t) => {
   const { store, dataFile, track } = makeStore(t);
   const { code, token } = hostRoom(store);
   store.createTask(code, token, { title: 'retired' });

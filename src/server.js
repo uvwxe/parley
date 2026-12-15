@@ -67,6 +67,16 @@ const CONTENT_TYPES = {
 // PARLEY_TRUST_PROXY: '1' trusts proxy headers from a loopback/private peer; 'cloudflare' also
 // honours CF-Connecting-IP / True-Client-IP. Render sits behind Cloudflare and sets RENDER, so a
 // truthy setting there is upgraded to 'cloudflare' automatically (covers older '1' deploys).
+// Keys in a URL end up in proxy logs, shell history and browser history. They are refused
+// unless the operator opts in for old configs with PARLEY_ALLOW_QUERY_KEY=1.
+function resolveAllowQueryKey(option) {
+  if (option !== undefined && option !== null) return Boolean(option);
+  return process.env.PARLEY_ALLOW_QUERY_KEY === '1';
+}
+
+const QUERY_KEY_REFUSED =
+  'Keys in the URL (?key=) are refused because URLs end up in logs and history. Send the key as an "Authorization: Bearer <key>" header instead (the relay operator can allow old configs with PARLEY_ALLOW_QUERY_KEY=1).';
+
 function resolveTrustProxy(option) {
   let trust = option;
   if (trust === undefined || trust === null) {
@@ -77,7 +87,7 @@ function resolveTrustProxy(option) {
   return trust && process.env.RENDER === 'true' ? 'cloudflare' : trust;
 }
 
-export function createServer({ dataFile, limits = {}, trustProxy } = {}) {
+export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey } = {}) {
   const config = { ...DEFAULT_LIMITS, ...limits };
   const store = createStore({ dataFile, limits: config });
   const sessions = new Map();
@@ -89,6 +99,8 @@ export function createServer({ dataFile, limits = {}, trustProxy } = {}) {
     hookLog: { at: 0, suppressed: 0 },
     limits: config,
     trustProxy: resolveTrustProxy(trustProxy),
+    allowQueryKey: resolveAllowQueryKey(allowQueryKey),
+    queryKeyWarned: false,
     rate,
     lastRateSweep: 0,
     internalSecret: crypto.randomBytes(24).toString('hex'),
@@ -118,6 +130,7 @@ export function createServer({ dataFile, limits = {}, trustProxy } = {}) {
     for (const [key, entry] of rate) {
       if (entry.resetAt <= now) rate.delete(key);
     }
+    store.releaseAbandonedClaims(now);
   }, MCP_SWEEP_MS);
   sweep.unref?.();
 
@@ -181,6 +194,25 @@ async function handle(req, res, store, context) {
 
   const parts = url.pathname.split('/').filter(Boolean);
   const isHook = parts[0] === 'api' && parts[1] === 'hook';
+  if (url.searchParams.has('key') && (isHook || url.pathname === '/mcp')) {
+    if (!context.allowQueryKey) {
+      if (url.pathname === '/mcp') {
+        req.resume();
+        sendMcpError(res, 400, QUERY_KEY_REFUSED);
+        return;
+      }
+      // Hooks never break the agent: answer empty, and tell the operator why.
+      req.resume();
+      logHookRejection(context, new Error('key sent in the URL; use an Authorization header'));
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+    if (!context.queryKeyWarned) {
+      context.queryKeyWarned = true;
+      console.error('parley: a client sent its key in the URL (?key=), which is deprecated; move it to an Authorization header');
+    }
+  }
   if (req.method === 'POST' && ((parts[0] === 'api' && !isHook) || url.pathname === '/mcp')) {
     requireJsonContentType(req);
   }
@@ -541,6 +573,47 @@ function logHookRejection(context, error) {
   log.suppressed = 0;
 }
 
+const HOOK_KIND_LABELS = {
+  join: ['member join', 'member joins'],
+  knock: ['join request waiting for admission', 'join requests waiting for admission'],
+  message: ['message', 'messages'],
+  task: ['task update', 'task updates'],
+  decision: ['decision update', 'decision updates'],
+  files: ['file claim change', 'file claim changes'],
+};
+
+// Metadata only: what changed and who changed it. Names are member-chosen, so they stay inside
+// the untrusted markers; message text is never included.
+function hookNotice(events, members, selfId, code) {
+  const counts = new Map();
+  let toYou = 0;
+  const senders = new Map();
+  const byId = new Map(members.map((member) => [member.id, member]));
+  for (const event of events) {
+    const kind = HOOK_KIND_LABELS[event.type] ? event.type : 'other';
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    if (event.type === 'message' && event.to === selfId) toYou += 1;
+    const member = byId.get(event.from);
+    if (member && !senders.has(member.id)) {
+      senders.set(member.id, `${member.name}${member.kind === 'human' ? ' (human)' : ''}`);
+    }
+  }
+  const parts = [];
+  for (const [kind, count] of counts) {
+    const [one, many] = HOOK_KIND_LABELS[kind] ?? ['other update', 'other updates'];
+    parts.push(`${count} ${count === 1 ? one : many}`);
+  }
+  const lines = [
+    `Parley room ${code}: ${events.length} new (${parts.join(', ')})${toYou ? `, ${toYou} addressed to you` : ''}.`,
+  ];
+  if (senders.size) {
+    const names = [...senders.values()].slice(0, HOOK_MAX_LINES).join(', ');
+    lines.push(`From:\n${wrapUntrusted(names)}`);
+  }
+  lines.push('Call parley_read when convenient to see them.');
+  return lines.join('\n');
+}
+
 function handleHook(req, res, store, url, context) {
   if (req.method !== 'GET' && req.method !== 'POST') throw new ApiError(404, 'not_found');
   req.resume();
@@ -548,6 +621,9 @@ function handleHook(req, res, store, url, context) {
   const rawEvent = query.get('event') ?? '';
   const eventName = /^[A-Za-z]{1,40}$/.test(rawEvent) ? rawEvent : 'UserPromptSubmit';
   const format = query.get('format') ?? '';
+  // Default 'notify': counts and senders only, so room text never rides into every turn.
+  // 'full' (opt-in) injects the message text itself, wrapped as untrusted content.
+  const mode = query.get('mode') === 'full' ? 'full' : 'notify';
 
   let text = '';
   try {
@@ -556,7 +632,9 @@ function handleHook(req, res, store, url, context) {
       query.get('room'),
       bearerToken(req) ?? query.get('key'),
     );
-    if (events.length) {
+    if (events.length && mode !== 'full') {
+      text = hookNotice(events, members, selfId, code);
+    } else if (events.length) {
       const lines = events.slice(0, HOOK_MAX_LINES).map((event) => {
         const line = formatEvent(event, members, selfId);
         return line.length > HOOK_MAX_LINE ? `${line.slice(0, HOOK_MAX_LINE - 1)}…` : line;

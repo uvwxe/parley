@@ -1,9 +1,15 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+
+// One source of truth for the version the MCP server reports.
+const PACKAGE_VERSION = JSON.parse(
+  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+).version;
 
 const DEFAULT_URL = 'http://localhost:7777';
 const NOT_IN_ROOM =
@@ -282,6 +288,10 @@ export function formatEvent(event, members, selfId) {
       const task = event.task ?? {};
       const actor = from ? oneLine(from.name) : 'unknown';
       const note = event.action === 'created' ? '' : latestNotePreview(task);
+      if (event.auto?.reason === 'inactive') {
+        const owner = byId.get(event.auto.member);
+        return `${at} task #${task.id} released automatically: ${owner ? oneLine(owner.name) : 'its owner'} was inactive for over ${Number(event.auto.minutes) || '?'} min`;
+      }
       return `${at} task #${task.id} ${event.action} by ${actor}${note ? ` — "${note}"` : ''}`;
     }
     case 'settings': {
@@ -328,6 +338,9 @@ export function formatEvent(event, members, selfId) {
         : '';
       const task = event.task !== undefined && event.task !== null ? ` (task #${oneLine(event.task)})` : '';
       const hasConflicts = Array.isArray(event.conflicts) && event.conflicts.length > 0;
+      if (event.auto?.reason === 'inactive') {
+        return `${at} ${author} file claims released automatically (inactive for over ${Number(event.auto.minutes) || '?'} min): ${removed?.length ? removed.join(', ') : 'none'}`;
+      }
       return `${at} ${author} ${what}${by}${task}${hasConflicts ? ' [CONFLICT]' : ''}`;
     }
     case 'decision': {
@@ -995,7 +1008,7 @@ function registerTools(server, bridge) {
 
 export function createMcpServer(bridge) {
   const server = new McpServer(
-    { name: 'parley', version: '1.1.0' },
+    { name: 'parley', version: PACKAGE_VERSION },
     { instructions: INSTRUCTIONS },
   );
   registerTools(server, bridge);

@@ -47,6 +47,13 @@ function defaultStaleMs() {
   const minutes = Number(process.env.PARLEY_STALE_MINUTES);
   return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 15 * 60_000;
 }
+// Claims of a member silent this long go back to the room. 0 (or 'off') disables.
+function defaultReleaseMs() {
+  const raw = process.env.PARLEY_RELEASE_MINUTES;
+  if (raw === undefined || raw === '') return 120 * 60_000;
+  const minutes = Number(raw);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 0;
+}
 const MAX_WAITERS_PER_MEMBER = 4;
 const REDACTED = '[redacted secret]';
 
@@ -476,6 +483,7 @@ export class Store {
       maxPersistBytes: 50 * 1024 * 1024,
       maxPendingPerSource: 3,
       staleMs: defaultStaleMs(),
+      releaseMs: defaultReleaseMs(),
       ...limits,
     };
     this.rooms = new Map();
@@ -758,6 +766,50 @@ export class Store {
     }
     if (removed) this.save();
     return removed;
+  }
+
+  // A member that vanished (crashed agent, closed laptop) must not hold tasks and files forever:
+  // after releaseMs of silence their claimed tasks reopen and their file claims are cleared.
+  // Blocked tasks keep their owner: "blocked" already tells the room the work is waiting.
+  releaseAbandonedClaims(nowMs = Date.now()) {
+    const releaseMs = this.limits.releaseMs;
+    if (!(releaseMs > 0)) return 0;
+    const minutes = Math.round(releaseMs / 60_000);
+    let released = 0;
+    for (const room of this.rooms.values()) {
+      for (const member of room.members) {
+        if (member.state !== 'admitted') continue;
+        const seen = Date.parse(member.lastSeen);
+        if (!Number.isFinite(seen) || nowMs - seen <= releaseMs) continue;
+        for (const task of room.tasks) {
+          if (task.owner !== member.id || task.status !== 'claimed') continue;
+          task.status = 'open';
+          task.owner = null;
+          task.updatedAt = now();
+          released += 1;
+          this.emit(room, 'task', null, {
+            task: this.eventTask(room, task),
+            action: 'released',
+            auto: { reason: 'inactive', member: member.id, minutes },
+          });
+        }
+        const files = Array.isArray(member.files) ? member.files : [];
+        if (files.length) {
+          const removed = [...files];
+          member.files = [];
+          released += removed.length;
+          this.emit(room, 'files', member.id, {
+            action: 'clear',
+            paths: [],
+            added: [],
+            removed,
+            conflicts: [],
+            auto: { reason: 'inactive', member: member.id, minutes },
+          });
+        }
+      }
+    }
+    return released;
   }
 
   // Admitted, holding a claimed task or a file claim, and silent for longer than staleMs. Flag only.

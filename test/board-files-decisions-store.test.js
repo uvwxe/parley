@@ -6,7 +6,7 @@ import test from 'node:test';
 import { createStore, publicInvite, redact } from '../src/store.js';
 
 function makeStore(t, limits = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-wave6-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-board-'));
   const dataFile = path.join(dir, 'rooms.json');
   const stores = [];
   const track = (store) => {
@@ -21,7 +21,7 @@ function makeStore(t, limits = {}) {
 }
 
 function hostRoom(store, opts = {}) {
-  const created = store.createRoom({ name: 'Wave 6 Room', ...opts });
+  const created = store.createRoom({ name: 'Board Room', ...opts });
   const owner = store.join(created.code, { name: 'owner', kind: 'human', token: created.ownerKey });
   return { code: created.code, owner };
 }
@@ -403,14 +403,14 @@ test('rich task fields (priority, branch, files) and admin force-release work cl
   store.decide(code, owner.token, admin.member.id, { action: 'promote' });
 
   const task = store.createTask(code, a1.token, {
-    title: 'Implement Wave 6',
+    title: 'Implement board',
     priority: 'high',
-    branch: '  feat/wave6  ',
-    files: ['./src/store.js', 'test\\wave6-store.test.js'],
+    branch: '  feat/board  ',
+    files: ['./src/store.js', 'test\\board-store.test.js'],
   });
   assert.equal(task.priority, 'high');
-  assert.equal(task.branch, 'feat/wave6');
-  assert.deepEqual(task.files, ['src/store.js', 'test/wave6-store.test.js']);
+  assert.equal(task.branch, 'feat/board');
+  assert.deepEqual(task.files, ['src/store.js', 'test/board-store.test.js']);
 
   // Default priority & invalid rich field validation
   const defaultTask = store.createTask(code, a1.token, { title: 'Plain task' });
@@ -447,10 +447,10 @@ test('rich task fields (priority, branch, files) and admin force-release work cl
     action: 'note',
     note: 'progress',
     priority: 'urgent',
-    branch: 'feat/wave6-v2',
+    branch: 'feat/board-v2',
   });
   assert.equal(updated.priority, 'urgent');
-  assert.equal(updated.branch, 'feat/wave6-v2');
+  assert.equal(updated.branch, 'feat/board-v2');
 
   // Admin (promoted human) can force-release another member's claimed task
   const released = store.taskAction(code, admin.token, task.id, { action: 'release' });
@@ -486,7 +486,7 @@ test('updateSettings supports owner-only room rename and repo updates without cl
     () => store.updateSettings(code, owner.token, { name: 'Halfway Mutated', repo: 'ftp://bad.example/repo' }),
     (err) => err.status === 400 && err.code === 'invalid_repo',
   );
-  assert.equal(store.room(code).name, 'Wave 6 Room');
+  assert.equal(store.room(code).name, 'Board Room');
 
   // Rename only preserves existing repo
   const renamed = store.updateSettings(code, owner.token, { name: '  New Room Name  ' });
@@ -529,7 +529,7 @@ test('updateSettings supports owner-only room rename and repo updates without cl
 });
 
 // ---------------------------------------------------------------------------
-// 5. Wave 7: redaction boundaries, strict branch/path validation, file events
+// 5. redaction boundaries, strict branch/path validation, file events
 // ---------------------------------------------------------------------------
 
 test('redact keeps word-like tokens intact and still removes real secrets', () => {

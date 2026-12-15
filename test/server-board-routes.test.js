@@ -6,7 +6,7 @@ import test from 'node:test';
 import { createServer } from '../src/server.js';
 
 async function startRelay(options = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-wave6-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-board-'));
   const server = createServer({ dataFile: path.join(dir, 'rooms.json'), ...options });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -53,7 +53,7 @@ async function call(base, pathname, { method = 'GET', token, body, rawBody, head
 }
 
 async function setupRoom(base) {
-  const created = await call(base, '/api/rooms', { method: 'POST', body: { name: 'Wave 6' } });
+  const created = await call(base, '/api/rooms', { method: 'POST', body: { name: 'Board' } });
   assert.equal(created.status, 201);
   const { code, ownerKey } = created.body;
 
@@ -113,7 +113,7 @@ async function knockAndAdmit(base, code, ownerToken, name) {
   return knock.body;
 }
 
-test('new Wave 6 routes reject unsupported HTTP methods with 404 not_found', async (t) => {
+test('board, file and decision routes reject unsupported HTTP methods with 404 not_found', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.close());
   const { code, owner } = await setupRoom(relay.base);
@@ -380,16 +380,16 @@ test('POST /settings requires owner and updates room settings', async (t) => {
   const updated = await call(relay.base, `/api/rooms/${code}/settings`, {
     method: 'POST',
     token: owner.token,
-    body: { name: 'Wave 6 Renamed', repo: 'https://github.com/acme/parley' },
+    body: { name: 'Board Renamed', repo: 'https://github.com/acme/parley' },
   });
   assert.equal(updated.status, 200);
   assert.equal(updated.body.room.code, code);
-  assert.equal(updated.body.room.name, 'Wave 6 Renamed');
+  assert.equal(updated.body.room.name, 'Board Renamed');
   assert.equal(updated.body.room.repo, 'https://github.com/acme/parley');
   assert.ok(updated.body.room.createdAt);
 });
 
-test('POST /settings needs a name or repo key and keeps the repo on a typo (C9)', async (t) => {
+test('POST /settings needs a name or repo key and keeps the repo on a typo', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.close());
   const { code, owner } = await setupRoom(relay.base);
@@ -398,14 +398,14 @@ test('POST /settings needs a name or repo key and keeps the repo on a typo (C9)'
   const initial = await call(relay.base, `/api/rooms/${code}/settings`, {
     method: 'POST',
     token: owner.token,
-    body: { name: 'Wave 6', repo },
+    body: { name: 'Board', repo },
   });
   assert.equal(initial.status, 200);
 
   const renamed = await call(relay.base, `/api/rooms/${code}/settings`, {
     method: 'POST',
     token: owner.token,
-    body: { name: 'Wave 6 Renamed' },
+    body: { name: 'Board Renamed' },
   });
   assert.equal(renamed.status, 200);
   assert.equal(renamed.body.room.repo, repo);
@@ -421,11 +421,11 @@ test('POST /settings needs a name or repo key and keeps the repo on a typo (C9)'
   }
 
   const after = await call(relay.base, `/api/rooms/${code}`, { token: owner.token });
-  assert.equal(after.body.room.name, 'Wave 6 Renamed');
+  assert.equal(after.body.room.name, 'Board Renamed');
   assert.equal(after.body.room.repo, repo);
 });
 
-test('invite names "." and ".." are rejected as invalid_name (C10)', async (t) => {
+test('invite names "." and ".." are rejected as invalid_name', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.close());
   const { code, owner } = await setupRoom(relay.base);
@@ -441,7 +441,7 @@ test('invite names "." and ".." are rejected as invalid_name (C10)', async (t) =
   }
 });
 
-test('POST /tasks reports file conflicts and claiming the task copies its files into the claims (C4)', async (t) => {
+test('POST /tasks reports file conflicts and claiming the task copies its files into the claims', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.close());
   const { code, owner, agent } = await setupRoom(relay.base);
@@ -486,7 +486,7 @@ test('POST /tasks reports file conflicts and claiming the task copies its files 
   assert.deepEqual([...agentRow.files].sort(), ['src/one.js', 'src/two.js']);
 });
 
-test('POST /files clear lets an admin clear another member\'s claims only (C5)', async (t) => {
+test('POST /files clear lets an admin clear another member\'s claims only', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.close());
   const { code, owner, agent, human } = await setupRoom(relay.base);
@@ -539,7 +539,7 @@ test('POST /files clear lets an admin clear another member\'s claims only (C5)',
   assert.deepEqual(clearEvent.paths, []);
 });
 
-test('POST /decisions/:id cancel resolves as cancelled and only humans may do it (C6)', async (t) => {
+test('POST /decisions/:id cancel resolves as cancelled and only humans may do it', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.close());
   const { code, owner, agent, human, humanAdmin } = await setupRoom(relay.base);
@@ -609,7 +609,7 @@ test('POST /decisions/:id cancel resolves as cancelled and only humans may do it
   assert.equal(cancelledEvent.decision.status, 'cancelled');
 });
 
-test('decision events keep the decision as it looked when emitted (C7)', async (t) => {
+test('decision events keep the decision as it looked when emitted', async (t) => {
   const relay = await startRelay();
   t.after(() => relay.close());
   const { code, owner, agent } = await setupRoom(relay.base);

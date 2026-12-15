@@ -8,7 +8,7 @@ import { createServer } from '../src/server.js';
 import { createBridge } from '../src/mcp.js';
 
 function makeStore(t, limits = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-wave8-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-deps-'));
   const dataFile = path.join(dir, 'rooms.json');
   const stores = [];
   t.after(() => {
@@ -24,7 +24,7 @@ function makeStore(t, limits = {}) {
 }
 
 function hostRoom(store) {
-  const created = store.createRoom({ name: 'Wave 8' });
+  const created = store.createRoom({ name: 'Dependencies' });
   const owner = store.join(created.code, { name: 'owner', kind: 'human', token: created.ownerKey });
   return { code: created.code, owner };
 }
@@ -140,7 +140,7 @@ test('old tasks on disk load with blockedBy []', (t) => {
 
 // --- stale flag -------------------------------------------------------------
 
-test('stale members and ownerStale tasks are flagged, never released', (t) => {
+test('stale members and ownerStale tasks are flagged; the flag itself releases nothing', (t) => {
   const { store } = makeStore(t, { staleMs: 60_000 });
   const { code, owner } = hostRoom(store);
   const agent = inviteAgent(store, code, owner.token, 'bot');
@@ -160,7 +160,7 @@ test('stale members and ownerStale tasks are flagged, never released', (t) => {
 
   const view = store.taskView(code, room.tasks[0]);
   assert.equal(view.ownerStale, true);
-  assert.equal(room.tasks[0].status, 'claimed', 'never auto-released');
+  assert.equal(room.tasks[0].status, 'claimed', 'the stale flag alone does not release');
   assert.equal(room.tasks[0].owner, agent.member.id);
 
   // a file claim alone also counts; activity clears it
@@ -175,7 +175,7 @@ test('stale members and ownerStale tasks are flagged, never released', (t) => {
 // --- REST -------------------------------------------------------------------
 
 test('REST: blockedBy on create/update, ready, claim 409, ownerStale', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-wave8-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-deps-'));
   const server = createServer({ dataFile: path.join(dir, 'rooms.json') });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;

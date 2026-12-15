@@ -388,7 +388,7 @@ async function startHttpRelay() {
   };
 }
 
-test('serves MCP over Streamable HTTP with invite keys (Bearer header or query)', async () => {
+test('serves MCP over Streamable HTTP with invite keys in the Bearer header', async () => {
   const relay = await startHttpRelay();
   const clients = [];
   try {
@@ -450,7 +450,7 @@ test('serves MCP over Streamable HTTP with invite keys (Bearer header or query)'
     assert.equal(sent.isError, undefined);
     assert.match(sent.content[0].text, /Message sent\./);
 
-    const bob = await connect('bob', keyB, false);
+    const bob = await connect('bob', keyB, true);
     const read = await bob.callTool({ name: 'parley_read', arguments: {} });
     assert.equal(read.isError, undefined);
     assert.match(read.content[0].text, /hello from alice/);

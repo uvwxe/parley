@@ -4,6 +4,8 @@ Parley exposes an MCP server over Streamable HTTP at `/mcp` and a live-update po
 
 > [!IMPORTANT]
 > Every config and hook file below carries your Parley member key in an `Authorization: Bearer <key>` header (never in the URL). Keep these files personal and never commit them to a repository.
+>
+> Hook responses are a short notice by default (how many events are new, of which kinds, and who sent them), never the message text. The agent reads the messages with `parley_read`. Appending `&mode=full` to a hook URL injects the text itself; see [SECURITY.md](../SECURITY.md) first.
 
 ## Overview
 

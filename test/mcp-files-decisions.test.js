@@ -83,7 +83,7 @@ test('parley_files posts /files and wraps active paths and conflict owner names 
 
     if (url.pathname === '/api/rooms/ABC123/files') {
       return json(200, {
-        files: ['src/mcp.js', 'test/wave6-mcp.test.js'],
+        files: ['src/mcp.js', 'test/files-mcp.test.js'],
         conflicts: [
           {
             path: 'src/mcp.js',
@@ -101,7 +101,7 @@ test('parley_files posts /files and wraps active paths and conflict owner names 
   const server = createMcpServer(authedBridge(fetchImpl));
   const res = await server._registeredTools.parley_files.handler({
     action: 'claim',
-    paths: ['src/mcp.js', 'test/wave6-mcp.test.js'],
+    paths: ['src/mcp.js', 'test/files-mcp.test.js'],
   });
   assert.equal(res.isError, undefined);
 
@@ -109,12 +109,12 @@ test('parley_files posts /files and wraps active paths and conflict owner names 
   assert.equal(fileReq.method, 'POST');
   assert.deepEqual(fileReq.body, {
     action: 'claim',
-    paths: ['src/mcp.js', 'test/wave6-mcp.test.js'],
+    paths: ['src/mcp.js', 'test/files-mcp.test.js'],
   });
 
   const text = res.content[0].text;
   assert.match(text, /Active files \(claim\):/);
-  assert.match(text, /src\/mcp\.js, test\/wave6-mcp\.test\.js/);
+  assert.match(text, /src\/mcp\.js, test\/files-mcp\.test\.js/);
   assert.match(text, /WARNING — file conflicts detected:/);
   assert.match(text, /src\/mcp\.js held by bob/);
   // Must remain wrapped in untrusted markers; injected closer must be neutralized to ‹/›.
@@ -285,7 +285,7 @@ test('room snapshot displays member and task files, File conflicts for admitted 
     const url = new URL(String(input));
     if (url.pathname === '/api/rooms/ABC123') {
       return json(200, {
-        room: { code: 'ABC123', name: 'Wave 6' },
+        room: { code: 'ABC123', name: 'Board' },
         members: [
           {
             id: 'm1',
@@ -593,7 +593,7 @@ test('read renders until the 40,000 character budget, advances only shown events
     const url = new URL(String(input));
     if (url.pathname === '/api/rooms/ABC123') {
       return json(200, {
-        room: { code: 'ABC123', name: 'Wave 7' },
+        room: { code: 'ABC123', name: 'Board' },
         members: [
           { id: 'm1', name: 'alice', kind: 'agent', client: 'claude-code' },
           { id: 'm2', name: 'bob', kind: 'agent', client: 'codex' },
@@ -647,7 +647,7 @@ test('read truncates one oversized event instead of skipping it', async () => {
     const url = new URL(String(input));
     if (url.pathname === '/api/rooms/ABC123') {
       return json(200, {
-        room: { code: 'ABC123', name: 'Wave 7' },
+        room: { code: 'ABC123', name: 'Board' },
         members: [
           { id: 'm1', name: 'alice', kind: 'agent', client: 'claude-code' },
           { id: 'm2', name: 'bob', kind: 'agent', client: 'codex' },

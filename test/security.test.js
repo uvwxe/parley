@@ -127,7 +127,7 @@ test('stranger with the party code is pending and sees nothing until an admin ad
   const events = await call(relay.base, `/api/rooms/${code}/events?since=0`, { token: host.token });
   assert.ok(events.body.events.some((event) => event.type === 'knock' && event.member.name === 'eve'));
   const hostHook = await call(relay.base, hookUrl(code), { token: host.token });
-  assert.match(hostHook.body.hookSpecificOutput.additionalContext, /eve.*asking to join/);
+  assert.match(hostHook.body.hookSpecificOutput.additionalContext, /1 join request waiting[^]*eve/);
 
   // Admin admits while eve long-polls /me.
   const waiting = call(relay.base, `/api/rooms/${code}/me?wait=10`, { token: eve.body.token });

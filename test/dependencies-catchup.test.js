@@ -9,7 +9,7 @@ import { createServer } from '../src/server.js';
 import { createStore } from '../src/store.js';
 
 function makeStore(t, limits = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-wave8-fixes-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-deps-'));
   const dataFile = path.join(dir, 'rooms.json');
   const stores = [];
   t.after(() => {
@@ -24,7 +24,7 @@ function makeStore(t, limits = {}) {
   return { store: open(), dataFile, open };
 }
 
-function hostRoom(store, name = 'Wave 8 Fixes') {
+function hostRoom(store, name = 'Dependencies') {
   const created = store.createRoom({ name });
   const owner = store.join(created.code, { name: 'owner', kind: 'human', token: created.ownerKey });
   return { code: created.code, owner };
@@ -36,7 +36,7 @@ function inviteAgent(store, code, adminToken, name) {
 }
 
 async function startRelay(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-wave8-fixes-srv-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-deps-srv-'));
   const server = createServer({ dataFile: path.join(dir, 'rooms.json') });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
@@ -424,9 +424,9 @@ test('non-creator non-admin cannot change blockedBy on update or claim; creator,
 
 // --- 9. Nits ----------------------------------------------------------------
 
-test('nits: Bridge.catchup sanitizes control chars and includes messages.more; MCP version is 1.1.0', async () => {
+test('Bridge.catchup sanitizes control chars and includes messages.more; MCP version matches package.json', async () => {
   const server = createMcpServer({});
-  assert.equal(server.server._serverInfo.version, '1.1.0');
+  assert.equal(server.server._serverInfo.version, '2.0.0');
 
   const digestPayload = {
     since: 1,
@@ -471,7 +471,7 @@ test('nits: Bridge.catchup sanitizes control chars and includes messages.more; M
   assert.ok(bodyLines.some((l) => l === 'Left: left user'));
 });
 
-test('nits: per-room lastSeen save throttle marks two rooms dirty independently', (t) => {
+test('per-room lastSeen save throttle marks two rooms dirty independently', (t) => {
   const { store } = makeStore(t);
   const a = hostRoom(store, 'Room A');
   const b = hostRoom(store, 'Room B');
