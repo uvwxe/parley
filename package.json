@@ -15,7 +15,8 @@
   ],
   "scripts": {
     "start": "node bin/parley.js serve",
-    "test": "node --test"
+    "test": "node --test",
+    "bench": "node bench/storage.js"
   },
   "engines": {
     "node": ">=20"
