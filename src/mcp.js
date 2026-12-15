@@ -1,9 +1,15 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+
+// One source of truth for the version the MCP server reports.
+const PACKAGE_VERSION = JSON.parse(
+  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+).version;
 
 const DEFAULT_URL = 'http://localhost:7777';
 const NOT_IN_ROOM =
@@ -1002,7 +1008,7 @@ function registerTools(server, bridge) {
 
 export function createMcpServer(bridge) {
   const server = new McpServer(
-    { name: 'parley', version: '1.1.0' },
+    { name: 'parley', version: PACKAGE_VERSION },
     { instructions: INSTRUCTIONS },
   );
   registerTools(server, bridge);

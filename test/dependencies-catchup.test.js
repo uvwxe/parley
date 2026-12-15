@@ -424,9 +424,9 @@ test('non-creator non-admin cannot change blockedBy on update or claim; creator,
 
 // --- 9. Nits ----------------------------------------------------------------
 
-test('Bridge.catchup sanitizes control chars and includes messages.more; MCP version is 1.1.0', async () => {
+test('Bridge.catchup sanitizes control chars and includes messages.more; MCP version matches package.json', async () => {
   const server = createMcpServer({});
-  assert.equal(server.server._serverInfo.version, '1.1.0');
+  assert.equal(server.server._serverInfo.version, '2.0.0');
 
   const digestPayload = {
     since: 1,
