@@ -96,7 +96,7 @@ test('an agent cannot call itself human through its client label', () => {
   const { store, done } = tempStore();
   try {
     const { code, token } = hostRoom(store);
-    for (const client of ['human', 'human, web', 'Human', 'not-a-human', 'a b', '(human)']) {
+    for (const client of ['human', 'human, web', 'Human', 'not-a-human', '(human)', '!!!']) {
       assert.throws(
         () => store.createInvite(code, token, { name: `seat${client.length}`, client }),
         (error) => error.status === 400 && error.code === 'invalid_client',
@@ -104,6 +104,8 @@ test('an agent cannot call itself human through its client label', () => {
       );
     }
     assert.equal(store.createInvite(code, token, { name: 'ok', client: 'claude-code' }).client, 'claude-code');
+    // Spaces and punctuation fold into a plain label instead of failing the join.
+    assert.equal(store.createInvite(code, token, { name: 'ok2', client: 'Claude Code (beta)' }).client, 'Claude-Code-beta');
   } finally {
     done();
   }

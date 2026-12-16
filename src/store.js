@@ -142,18 +142,22 @@ export function redact(value) {
   return out;
 }
 
-// A client is a short tool label such as claude-code, codex or cursor. It is shown next to the
-// member's name, so it may not contain spaces, punctuation that could fake a label, or the word
-// "human": only the member's kind decides whether Parley calls someone a human.
-const CLIENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
-
+// A client is a short tool label such as claude-code, codex or cursor, shown next to the
+// member's name. It is folded to a plain slug ("Claude Code" becomes "Claude-Code") so it cannot
+// carry punctuation that fakes a label, and the word "human" is refused: only the member's
+// kind decides whether Parley calls someone a human.
 function cleanClient(value) {
   if (value === undefined || value === null) return '';
   if (typeof value !== 'string') throw new ApiError(400, 'invalid_client');
-  const client = value.trim();
-  if (!client) return '';
-  if (client.length > LIMITS.client) throw new ApiError(400, 'client_too_long');
-  if (!CLIENT_PATTERN.test(client) || /human/i.test(client)) throw new ApiError(400, 'invalid_client');
+  const raw = value.trim();
+  if (raw.length > LIMITS.client) throw new ApiError(400, 'client_too_long');
+  const client = raw
+    .normalize('NFKC')
+    .replace(/\s+/g, '-')
+    .replace(/[^A-Za-z0-9._+-]/g, '')
+    .replace(/^[^A-Za-z0-9]+/, '');
+  if (/human/i.test(client)) throw new ApiError(400, 'invalid_client');
+  if (raw && !client) throw new ApiError(400, 'invalid_client');
   return redact(client);
 }
 
