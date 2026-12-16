@@ -125,8 +125,14 @@ const SECRET_PATTERNS = [
 const URL_USERINFO = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,63}:\/\/)([^/\s@]+)@/gi;
 
 // Applied before anything is stored or broadcast.
+// Bidirectional override and isolate controls can make text display in a different order than
+// it is stored ("Trojan Source"): a file name or command that reads as harmless can hide another.
+// They are never needed in a chat line, so they are removed before anything is stored.
+const BIDI_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/g;
+
 export function redact(value) {
   if (typeof value !== 'string') return value;
+  value = value.replace(BIDI_CONTROLS, '');
   // Any scheme://user:pass@; a bare user (ssh://git@host) is only a credential over http(s).
   let out = value.replace(URL_USERINFO, (match, scheme, userinfo) =>
     userinfo.includes(':') || /^https?:\/\/$/i.test(scheme) ? `${scheme}${REDACTED}@` : match,
@@ -135,22 +141,44 @@ export function redact(value) {
   return out;
 }
 
+// A client is a short tool label such as claude-code, codex or cursor. It is shown next to the
+// member's name, so it may not contain spaces, punctuation that could fake a label, or the word
+// "human": only the member's kind decides whether Parley calls someone a human.
+const CLIENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
+
 function cleanClient(value) {
   if (value === undefined || value === null) return '';
   if (typeof value !== 'string') throw new ApiError(400, 'invalid_client');
   const client = value.trim();
+  if (!client) return '';
   if (client.length > LIMITS.client) throw new ApiError(400, 'client_too_long');
+  if (!CLIENT_PATTERN.test(client) || /human/i.test(client)) throw new ApiError(400, 'invalid_client');
   return redact(client);
 }
 
+// Room names are single-line text: invisible format characters (bidi overrides, zero-width
+// spaces) are dropped and control or line-separator characters become spaces.
 function cleanRoomName(value) {
-  if (typeof value !== 'string' || !value.trim()) return 'Untitled room';
-  const name = value.trim();
+  if (typeof value !== 'string') return 'Untitled room';
+  const name = value
+    .replace(/\p{Cf}/gu, '')
+    .replace(/[\p{Cc}\u2028\u2029]+/gu, ' ')
+    .trim();
+  if (!name) return 'Untitled room';
   if (name.length > LIMITS.roomName) throw new ApiError(400, 'name_too_long');
   return redact(name);
 }
 
 const INVALID_NAME = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+// Names are compared after NFKC folding, so a full-width or stylised copy of a name ("ａlex",
+// "𝐚𝐥𝐞𝐱") counts as the same name and is refused as taken.
+export const nameKey = (name) => String(name).normalize('NFKC').toLowerCase();
+
+// A name that mixes Latin with Cyrillic or Greek letters is almost always a lookalike of
+// another member ("аlex" with a Cyrillic а), so it is refused.
+const LATIN = /\p{Script=Latin}/u;
+const LOOKALIKE_SCRIPTS = /[\p{Script=Cyrillic}\p{Script=Greek}]/u;
 
 // Member and invite-seat names must be non-empty single-line text with no
 // control, format or line-separator characters.
@@ -158,6 +186,8 @@ function validateName(name) {
   if (!name || name === '.' || name === '..') throw new ApiError(400, 'invalid_name');
   if (INVALID_NAME.test(name)) throw new ApiError(400, 'invalid_name');
   if (name.length > LIMITS.name) throw new ApiError(400, 'name_too_long');
+  const folded = name.normalize('NFKC');
+  if (LATIN.test(folded) && LOOKALIKE_SCRIPTS.test(folded)) throw new ApiError(400, 'invalid_name');
 }
 
 // Task events carry only the latest note, so a long note history is not re-sent with every change.
@@ -615,8 +645,15 @@ export class Store {
     this.timer.unref?.();
   }
 
+  // Past 90% of the budget no new rooms are created, so one visitor cannot fill the store with
+  // empty rooms. Rooms that already exist keep working until the store is completely full:
+  // write() trims the largest rooms first, so an attacker's own rooms give way before others.
   isOverBudget() {
     return this.persistedBytes > 0.9 * this.limits.maxPersistBytes;
+  }
+
+  isFull() {
+    return this.persistedBytes >= this.limits.maxPersistBytes;
   }
 
   // Refresh the .bak from the current (still-good) data file, at most once per hour.
@@ -688,7 +725,10 @@ export class Store {
       const tmp = `${this.dataFile}.tmp`;
       const fd = fs.openSync(tmp, 'w', DATA_FILE_MODE);
       try {
-        fs.writeSync(fd, json);
+        // A .tmp left by a crash keeps its old mode when reopened, so set the mode explicitly,
+        // and write through writeFileSync, which loops until every byte is written.
+        if (process.platform !== 'win32') fs.fchmodSync(fd, DATA_FILE_MODE);
+        fs.writeFileSync(fd, json);
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
@@ -958,7 +998,7 @@ export class Store {
 
     const suppliedToken = typeof token === 'string' && token ? token : '';
     const hash = suppliedToken ? hashToken(suppliedToken) : '';
-    const lower = memberName.toLowerCase();
+    const lower = nameKey(memberName);
     // Only a keyed hash of the knocking address is kept, and only while the member is pending. The key
     // lives in memory, so a stored tag cannot be reversed by hashing every address; after a restart
     // old knocks no longer count per address (the room-wide pending cap still applies).
@@ -969,7 +1009,7 @@ export class Store {
     room.members = room.members.filter(
       (member) => member.state !== 'pending' || Date.parse(member.joinedAt) > cutoff,
     );
-    let existing = room.members.find((member) => member.name.toLowerCase() === lower);
+    let existing = room.members.find((member) => nameKey(member.name) === lower);
 
     if (existing && suppliedToken && hashMatches(existing.tokenHash, hash)) {
       existing.lastSeen = now();
@@ -996,7 +1036,7 @@ export class Store {
     if (suppliedToken && !claiming && !invite) {
       throw new ApiError(existing ? 409 : 400, existing ? 'name_taken' : 'bad_token');
     }
-    if (invite && invite.name.toLowerCase() !== lower) {
+    if (invite && nameKey(invite.name) !== lower) {
       throw new ApiError(403, 'invite_name_mismatch');
     }
 
@@ -1017,7 +1057,7 @@ export class Store {
       if (admittedCount(room) >= LIMITS.members) throw new ApiError(400, 'room_full');
     } else {
       // A live invite reserves its seat name against anyone who has not got the key.
-      if (room.invites.some((candidate) => candidate.name.toLowerCase() === lower)) {
+      if (room.invites.some((candidate) => nameKey(candidate.name) === lower)) {
         throw new ApiError(409, 'name_reserved');
       }
       if (room.locked) throw new ApiError(403, 'room_locked');
@@ -1317,8 +1357,8 @@ export class Store {
   revokeInvite(code, token, name) {
     const { room, member } = this.requireAdmin(code, token);
     pruneInvites(room);
-    const targetName = String(name ?? '').trim().toLowerCase();
-    const idx = room.invites.findIndex((invite) => invite.name.toLowerCase() === targetName);
+    const targetName = nameKey(String(name ?? '').trim());
+    const idx = room.invites.findIndex((invite) => nameKey(invite.name) === targetName);
     if (idx < 0) throw new ApiError(404, 'invite_not_found');
     const [removed] = room.invites.splice(idx, 1);
     this.backupDue = true;
@@ -1476,7 +1516,7 @@ export class Store {
 
   createDecision(code, token, { question, options, context = '' } = {}) {
     const { room, member } = this.auth(code, token);
-    if (this.isOverBudget()) throw new ApiError(503, 'capacity');
+    if (this.isFull()) throw new ApiError(503, 'capacity');
     if (typeof question !== 'string') throw new ApiError(400, 'invalid_question');
     const collapsedQuestion = question.replace(/[\r\n\u2028\u2029\u0085\v\f]+/g, ' ').trim();
     if (!collapsedQuestion) throw new ApiError(400, 'invalid_question');
@@ -1562,7 +1602,7 @@ export class Store {
     if (typeof note !== 'string') throw new ApiError(400, 'invalid_note');
     if (note.length > LIMITS.note) throw new ApiError(400, 'note_too_long');
     const cleanNote = redact(note.trim());
-    if (cleanNote && this.isOverBudget()) throw new ApiError(503, 'capacity');
+    if (cleanNote && this.isFull()) throw new ApiError(503, 'capacity');
 
     const resolvedTs = now();
     const status = action === 'cancel' ? 'cancelled' : 'resolved';
@@ -1719,7 +1759,7 @@ export class Store {
 
   createTask(code, token, { title, description = '', priority = 'normal', branch = '', files = [], blockedBy } = {}) {
     const { room, member } = this.auth(code, token);
-    if (this.isOverBudget()) throw new ApiError(503, 'capacity');
+    if (this.isFull()) throw new ApiError(503, 'capacity');
     const taskTitle = typeof title === 'string' ? title.trim() : '';
     if (!taskTitle) throw new ApiError(400, 'invalid_title');
     if (taskTitle.length > LIMITS.title) throw new ApiError(400, 'title_too_long');
@@ -1828,7 +1868,7 @@ export class Store {
       if (note.trim()) noteText = note;
     }
     if (action === 'note' && !noteText) throw new ApiError(400, 'note_required');
-    if (noteText && this.isOverBudget()) throw new ApiError(503, 'capacity');
+    if (noteText && this.isFull()) throw new ApiError(503, 'capacity');
 
     let nextPriority = task.priority;
     if (priority !== undefined) {
@@ -2020,6 +2060,7 @@ export class Store {
       if (target.role === 'owner') throw new ApiError(403, 'owner_protected');
       if (target.role !== 'admin') return { member: this.publicMember(room, target) };
       target.role = 'member';
+      dropInvitesBy(room, target.id);
       this.backupDue = true;
       this.emit(room, 'role', actor.id, { member: this.publicMember(room, target), by: actor.id });
       return { member: this.publicMember(room, target) };
@@ -2040,6 +2081,8 @@ export class Store {
     if (target.role === 'admin' && actor.role !== 'owner') throw new ApiError(403, 'forbidden');
     if (action === 'remove' && target.state === 'admitted') target.files = [];
     room.members.splice(room.members.indexOf(target), 1);
+    // Seats a removed admin created would otherwise still let new agents in on their behalf.
+    dropInvitesBy(room, target.id);
     this.backupDue = true;
     this.emit(room, 'leave', actor.id, {
       member: this.publicMember(room, target),
@@ -2079,18 +2122,18 @@ export class Store {
     const seatName = typeof name === 'string' ? name.trim() : '';
     validateName(seatName);
     const client = cleanClient(rawClient);
-    const lower = seatName.toLowerCase();
+    const lower = nameKey(seatName);
     // A pending knock does not block the seat: the invite holder replaces it on join.
     if (
       room.members.some(
-        (candidate) => candidate.state === 'admitted' && candidate.name.toLowerCase() === lower,
+        (candidate) => candidate.state === 'admitted' && nameKey(candidate.name) === lower,
       )
     ) {
       throw new ApiError(409, 'name_taken');
     }
     pruneInvites(room);
     // A live invite is already in an agent's hands: replacing it would revoke a pasted key.
-    if (room.invites.some((invite) => invite.name.toLowerCase() === lower)) {
+    if (room.invites.some((invite) => nameKey(invite.name) === lower)) {
       throw new ApiError(409, 'name_reserved');
     }
     if (room.invites.length >= LIMITS.invites) throw new ApiError(429, 'too_many_invites');
@@ -2107,6 +2150,11 @@ export class Store {
     this.save(room);
     return { key, name: seatName, client, expiresAt };
   }
+}
+
+// Unused invite keys belong to the admin who made them: they die when that admin loses the role.
+function dropInvitesBy(room, memberId) {
+  room.invites = room.invites.filter((invite) => invite.createdBy !== memberId);
 }
 
 export function createStore(options = {}) {

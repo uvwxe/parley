@@ -12,8 +12,11 @@ const AGENTS = [
 ];
 const DECISION_WAIT_MS = 5 * 60 * 1000;
 
+// A private, randomly named folder: nobody else on the machine can guess the path or plant a
+// file there before the demo starts.
 export function demoDataFile() {
-  return path.join(os.tmpdir(), `parley-demo-${process.pid}.json`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-demo-'));
+  return path.join(dir, 'rooms.json');
 }
 
 export function cleanupDemoData(file) {
@@ -22,6 +25,14 @@ export function cleanupDemoData(file) {
       fs.rmSync(candidate, { force: true });
     } catch {
       // Best effort: the OS clears its temp folder anyway.
+    }
+  }
+  const dir = path.dirname(file);
+  if (path.basename(dir).startsWith('parley-demo-')) {
+    try {
+      fs.rmdirSync(dir);
+    } catch {
+      // Not empty or already gone: leave it.
     }
   }
 }

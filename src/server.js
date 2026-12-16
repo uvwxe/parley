@@ -91,7 +91,28 @@ function resolveTrustProxy(option) {
   return trust && process.env.RENDER === 'true' ? 'cloudflare' : trust;
 }
 
-export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey } = {}) {
+// PARLEY_ALLOWED_HOSTS: comma-separated host names the relay answers to (no ports). When set,
+// a request for any other Host gets 421, which stops DNS-rebinding pages from talking to a relay
+// on localhost. Unset means any Host is accepted, as before.
+export function parseAllowedHosts(value) {
+  if (Array.isArray(value)) value = value.join(',');
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const hosts = value
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase().replace(/^\[|\]$/g, ''))
+    .filter(Boolean);
+  return hosts.length ? hosts : null;
+}
+
+export const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '::1'];
+
+function requestHostname(req) {
+  const raw = String(req.headers.host ?? '').trim().toLowerCase();
+  if (raw.startsWith('[')) return raw.slice(1, raw.indexOf(']') > 0 ? raw.indexOf(']') : undefined);
+  return raw.replace(/:\d*$/, '');
+}
+
+export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey, allowedHosts } = {}) {
   const config = { ...DEFAULT_LIMITS, ...limits };
   const store = createStore({ dataFile, limits: config });
   const sessions = new Map();
@@ -104,6 +125,7 @@ export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey 
     limits: config,
     trustProxy: resolveTrustProxy(trustProxy),
     allowQueryKey: resolveAllowQueryKey(allowQueryKey),
+    allowedHosts: parseAllowedHosts(allowedHosts ?? process.env.PARLEY_ALLOWED_HOSTS),
     queryKeyWarned: false,
     rate,
     lastRateSweep: 0,
@@ -153,8 +175,8 @@ export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey 
   return server;
 }
 
-export function startServer({ port, dataFile, host } = {}) {
-  const server = createServer({ dataFile });
+export function startServer({ port, dataFile, host, allowedHosts } = {}) {
+  const server = createServer({ dataFile, allowedHosts });
   const configured = port === undefined || port === null || port === ''
     ? process.env.PORT
     : port;
@@ -194,6 +216,15 @@ async function handle(req, res, store, context) {
     if (req.method !== 'GET') throw new ApiError(404, 'not_found');
     sendJson(res, 200, { ok: true });
     return;
+  }
+
+  // The in-process MCP bridge always calls 127.0.0.1 and proves itself with the secret header.
+  if (
+    context.allowedHosts &&
+    !context.allowedHosts.includes(requestHostname(req)) &&
+    !isInternal(req, context.internalSecret)
+  ) {
+    throw new ApiError(421, 'unknown_host');
   }
 
   if (url.pathname === '/api/info') {
@@ -532,35 +563,44 @@ function requestIp(req, { trustProxy, internalSecret }) {
   return clientIp(req, trustProxy);
 }
 
+const RATE_OVERFLOW = 'overflow';
+const RATE_OVERFLOW_FACTOR = 20;
+
 function enforceRate(req, res, context, bucket) {
   const { limits, rate } = context;
   const ip = requestIp(req, context);
 
   const spec = RATE_WINDOWS[bucket];
   const nowMs = Date.now();
-  const key = `${bucket}:${ip}`;
+  let key = `${bucket}:${ip}`;
+  let limit = limits[spec.limit];
   let entry = rate.get(key);
-  if (!entry || entry.resetAt <= nowMs) {
-    if (!rate.has(key) && rate.size >= limits.maxRateEntries) {
-      // Sweep expired entries at most once per 10 s so a full map under flood stays O(1).
-      if (nowMs - context.lastRateSweep >= 10_000) {
-        context.lastRateSweep = nowMs;
-        for (const [candidate, candidateEntry] of rate) {
-          if (candidateEntry.resetAt <= nowMs) rate.delete(candidate);
-        }
-      }
-      while (rate.size >= limits.maxRateEntries) {
-        const oldest = rate.keys().next().value;
-        if (oldest === undefined) break;
-        rate.delete(oldest);
+  if (!entry && rate.size >= limits.maxRateEntries) {
+    // Sweep expired entries at most once per 10 s so a full map under flood stays O(1).
+    if (nowMs - context.lastRateSweep >= 10_000) {
+      context.lastRateSweep = nowMs;
+      for (const [candidate, candidateEntry] of rate) {
+        if (candidateEntry.resetAt <= nowMs) rate.delete(candidate);
       }
     }
+    if (rate.size >= limits.maxRateEntries) {
+      // Still full: live counters are never evicted, or a flood of addresses would reset a
+      // client's own count. New addresses share one overflow counter with a larger limit instead.
+      key = `${bucket}:${RATE_OVERFLOW}`;
+      limit *= RATE_OVERFLOW_FACTOR;
+      entry = rate.get(key);
+      if (!entry) {
+        const oldest = rate.keys().next().value;
+        if (oldest !== undefined) rate.delete(oldest);
+      }
+    }
+  }
+  if (!entry || entry.resetAt <= nowMs) {
     entry = { count: 0, resetAt: nowMs + spec.windowMs };
     rate.set(key, entry);
   }
   entry.count += 1;
 
-  const limit = limits[spec.limit];
   if (entry.count <= limit) return;
   const retryAfter = Math.max(1, Math.ceil((entry.resetAt - nowMs) / 1000));
   res.setHeader('Retry-After', String(retryAfter));
@@ -895,15 +935,41 @@ async function readJson(req, { allowArray = false } = {}) {
   let size = 0;
   let tooLarge = false;
 
-  for await (const chunk of req) {
-    if (tooLarge) continue;
-    size += chunk.length;
-    if (size > MAX_BODY) {
-      tooLarge = true;
-      chunks.length = 0;
-      continue;
-    }
-    chunks.push(chunk);
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > MAX_BODY) tooLarge = true;
+  if (!tooLarge && !req.readableEnded) {
+    // Stop reading at the limit: draining a huge upload would keep the server busy for nothing.
+    // The stream is paused, not destroyed, so the 413 still reaches the client before the
+    // connection closes (fail() sends Connection: close).
+    tooLarge = await new Promise((resolve, reject) => {
+      const onData = (chunk) => {
+        size += chunk.length;
+        if (size > MAX_BODY) {
+          cleanup();
+          req.pause();
+          chunks.length = 0;
+          resolve(true);
+          return;
+        }
+        chunks.push(chunk);
+      };
+      const onEnd = () => {
+        cleanup();
+        resolve(false);
+      };
+      const onError = (error) => {
+        cleanup();
+        reject(error);
+      };
+      const cleanup = () => {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+      };
+      req.on('data', onData);
+      req.on('end', onEnd);
+      req.on('error', onError);
+    });
   }
 
   if (tooLarge) throw new ApiError(413, 'payload_too_large');
@@ -1008,6 +1074,8 @@ function sendJson(res, status, data) {
 function fail(res, error) {
   if (res.writableEnded || res.destroyed) return;
   if (error instanceof ApiError) {
+    // The rest of an oversized body is never read: close the connection once the answer is sent.
+    if (error.status === 413) res.setHeader('Connection', 'close');
     sendJson(res, error.status, { error: error.code, ...error.extra });
     return;
   }

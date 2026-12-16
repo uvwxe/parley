@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import { startServer } from '../src/server.js';
+import { LOOPBACK_HOSTS, startServer } from '../src/server.js';
 
 const args = process.argv.slice(2);
 // No command means "run the relay", so `npx github:uvwxe/parley` just works.
@@ -104,7 +104,10 @@ if (command === 'serve') {
   const dataFile = process.env.PARLEY_DATA || demoDataFile();
   const ownsData = !process.env.PARLEY_DATA;
   // The demo is for one person on one machine: stay on loopback unless asked otherwise.
-  const server = startServer({ port, host: host || '127.0.0.1', dataFile });
+  // A demo on loopback answers only to localhost names, so no other web page can reach it
+  // through DNS rebinding. --host or PARLEY_ALLOWED_HOSTS opts out.
+  const allowedHosts = host || process.env.PARLEY_ALLOWED_HOSTS ? undefined : LOOPBACK_HOSTS;
+  const server = startServer({ port, host: host || '127.0.0.1', dataFile, allowedHosts });
   flushOnExit(server, () => {
     if (ownsData) cleanupDemoData(dataFile);
   });
