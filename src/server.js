@@ -5,7 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { createBridge, createMcpServer, formatEvent, wrapUntrusted } from './mcp.js';
+import { PACKAGE_VERSION, createBridge, createMcpServer, formatEvent, wrapUntrusted } from './mcp.js';
 import { ApiError, createStore } from './store.js';
 
 const MAX_BODY = 64 * 1024;
@@ -16,6 +16,10 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const HOOK_MAX_LINES = 20;
 const HOOK_MAX_LINE = 400;
 const HOOK_LOG_INTERVAL_MS = 60 * 1000;
+export function isEphemeral(env = process.env) {
+  return /^(1|true|yes)$/i.test(String(env.PARLEY_EPHEMERAL || '').trim());
+}
+
 const PUBLIC_DIR = path.resolve(fileURLToPath(new URL('../public/', import.meta.url)));
 
 const DEFAULT_LIMITS = {
@@ -189,6 +193,14 @@ async function handle(req, res, store, context) {
   if (url.pathname === '/health') {
     if (req.method !== 'GET') throw new ApiError(404, 'not_found');
     sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (url.pathname === '/api/info') {
+    if (req.method !== 'GET') throw new ApiError(404, 'not_found');
+    // Public, unauthenticated facts the landing page needs: which version runs, and whether
+    // this relay forgets rooms on restart (e.g. a free host with no disk).
+    sendJson(res, 200, { version: PACKAGE_VERSION, ephemeral: isEphemeral() });
     return;
   }
 

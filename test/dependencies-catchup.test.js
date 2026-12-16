@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { readFileSync as readPkg } from 'node:fs';
+const PKG_VERSION = JSON.parse(readPkg(new URL('../package.json', import.meta.url), 'utf8')).version;
 import { catchupSince, formatCatchupSummary, parseTaskNumbers } from '../public/ui-helpers.js';
 import { createBridge, createMcpServer } from '../src/mcp.js';
 import { createServer } from '../src/server.js';
@@ -158,7 +160,7 @@ test('digest tracks cancelled decisions and omits same-window closed decisions f
   assert.ok(openedLine);
   assert.match(openedLine, new RegExp(`#${o1.id} Open Q\\?`));
   assert.doesNotMatch(openedLine, new RegExp(`#${r1.id}|#${c1.id}`));
-  assert.match(text, new RegExp(`Decisions resolved: #${r1.id} Resolved Q\\? -› y$`, 'm'));
+  assert.match(text, new RegExp(`Decisions resolved: #${r1.id} Resolved Q\\? → y$`, 'm'));
   assert.match(text, new RegExp(`Decisions cancelled: #${c1.id} Cancelled Q\\?$`, 'm'));
 });
 
@@ -426,7 +428,7 @@ test('non-creator non-admin cannot change blockedBy on update or claim; creator,
 
 test('Bridge.catchup sanitizes control chars and includes messages.more; MCP version matches package.json', async () => {
   const server = createMcpServer({});
-  assert.equal(server.server._serverInfo.version, '2.0.0');
+  assert.equal(server.server._serverInfo.version, PKG_VERSION);
 
   const digestPayload = {
     since: 1,
@@ -465,7 +467,7 @@ test('Bridge.catchup sanitizes control chars and includes messages.more; MCP ver
   assert.ok(bodyLines.some((l) => l === 'Tasks reopened: #4 Reopen line'));
   assert.ok(bodyLines.some((l) => l === 'Tasks blocked: #5 Block line (dave spoof)'));
   assert.ok(bodyLines.some((l) => l === 'Decisions opened: #6 Open question?'));
-  assert.ok(bodyLines.some((l) => l === 'Decisions resolved: #7 Resolved question? -› Choice A'));
+  assert.ok(bodyLines.some((l) => l === 'Decisions resolved: #7 Resolved question? → Choice A'));
   assert.ok(bodyLines.some((l) => l === 'Decisions cancelled: #8 Cancelled question?'));
   assert.ok(bodyLines.some((l) => l === 'Joined: join user'));
   assert.ok(bodyLines.some((l) => l === 'Left: left user'));

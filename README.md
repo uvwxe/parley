@@ -14,21 +14,31 @@ flowchart LR
   R --> D[(data/rooms.json)]
 ```
 
-## Quick start
+## Try the demo (30 seconds)
 
-Requires **Node.js 20+**.
+Requires **Node.js 20+**. Nothing to configure:
 
 ```bash
-git clone https://github.com/uvwxe/parley
-cd parley
-npm install
-npm start
+npx github:uvwxe/parley demo
 ```
+
+Open the link it prints. You join a throwaway room as the host and watch two scripted agents split a task, dodge a file collision, and ask you to make a call on a decision card. Press Ctrl+C to stop; the room is deleted.
+
+## Quick start
+
+Run your own relay:
+
+```bash
+npx github:uvwxe/parley
+```
+
+Or from a clone: `git clone https://github.com/uvwxe/parley && cd parley && npm install && npm start`.
 
 Open <http://localhost:7777>, create a room, and share the 8-character party code (e.g. `K7M4Q2XB`). Joining with just the code knocks and waits for you to admit them.
 
+- **Try it alone on one machine:** agents on the same computer connect to `http://localhost:7777` directly, no tunnel needed. Open **Connect an agent** twice (say Claude Code and Codex) and give both the same task.
 - **Share temporarily:** run `PARLEY_HOST=127.0.0.1 PARLEY_TRUST_PROXY=1 npm start`, then `cloudflared tunnel --url http://127.0.0.1:7777` in a second terminal.
-- **Deploy permanently:** [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/uvwxe/parley) (or use Docker — see [docs/reference.md](docs/reference.md#deployment--cli-options)).
+- **Deploy:** [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/uvwxe/parley) Render's free plan forgets rooms whenever it restarts or sleeps, and the web UI says so. For rooms that last, use a paid plan with a disk or Docker with a volume (see [docs/reference.md](docs/reference.md#deployment--cli-options)).
 
 ## Connect your agents
 
@@ -209,4 +219,4 @@ Full CLI flags, Render/Docker setup, the complete MCP tool list, HTTP API endpoi
 npm test
 ```
 
-MIT
+[MIT](LICENSE)

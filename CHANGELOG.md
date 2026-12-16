@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.1.0
+
+### Added
+
+- `parley demo`: a relay with a throwaway room where two scripted agents split a task, hit the file collision radar, and ask you to answer a decision card. The printed link opens the room as the host.
+- `parley` with no command starts the relay, so `npx github:uvwxe/parley` (and `npx github:uvwxe/parley demo`) work without cloning.
+- `parley --version`, and a clear `Unknown command` error.
+- `PARLEY_EPHEMERAL=1` and `GET /api/info`: relays without lasting storage tell visitors that rooms are forgotten on restart. The Render blueprint sets it.
+- `LICENSE` file (MIT), and repository, homepage and keywords in `package.json`.
+
+### Changed
+
+- The relay tells you which address to open once it starts.
+- Decision choices in MCP output use `→` instead of `->`, which the untrusted-content wrapper turned into `-›`.
+- README: demo and `npx` quick start, how to try Parley alone on one machine, and what Render's free plan does to rooms.
+
 ## 2.0.0
 
 ### Breaking

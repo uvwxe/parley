@@ -28,6 +28,7 @@ const pendingNameEl = document.getElementById("pending-name");
 const pendingStatusEl = document.getElementById("pending-status");
 const roomView = document.getElementById("room");
 const insecureBanner = document.getElementById("insecure-banner");
+const ephemeralBanner = document.getElementById("ephemeral-banner");
 const createForm = document.getElementById("create-form");
 const joinForm = document.getElementById("join-form");
 const createRoomName = document.getElementById("create-room-name");
@@ -5502,6 +5503,45 @@ function bindEvents() {
   });
 }
 
+// `parley demo` prints a room link ending in #token=…&name=…, so the person who started the
+// demo lands in the room as its host. Save the session like a normal join, then drop the hash
+// so the key does not linger in the address bar or get copied with the room link.
+function adoptHashSession(code) {
+  if (!location.hash || location.hash.length < 2) return;
+  // Only the local demo hands out such links. Elsewhere, drop the hash without using it, so a
+  // crafted link cannot sign a visitor in to someone else's seat.
+  const local = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+  if (!local) {
+    history.replaceState(history.state, "", location.pathname + location.search);
+    return;
+  }
+  let params;
+  try {
+    params = new URLSearchParams(location.hash.slice(1));
+  } catch {
+    return;
+  }
+  const token = params.get("token") || "";
+  const name = (params.get("name") || "").trim().slice(0, 40);
+  if (token && name && !readStore(tokenKey(code))) {
+    writeStore(tokenKey(code), token);
+    writeStore(nameKey(code), name);
+  }
+  history.replaceState(history.state, "", location.pathname + location.search);
+}
+
+async function loadRelayInfo() {
+  if (!ephemeralBanner) return;
+  try {
+    const res = await fetch("/api/info", { headers: { accept: "application/json" } });
+    if (!res.ok) return;
+    const info = await res.json();
+    ephemeralBanner.hidden = !(info && info.ephemeral === true);
+  } catch {
+    // Older relays have no /api/info; showing nothing is the right fallback.
+  }
+}
+
 function init() {
   bindEvents();
   state.alertsEnabled = readStore(ALERTS_KEY) === "1";
@@ -5512,8 +5552,10 @@ function init() {
     && location.hostname !== "127.0.0.1"
   );
   renderConnectCode();
+  void loadRelayInfo();
 
   const code = codeFromPath();
+  if (code) adoptHashSession(code);
   const lastName = readStore("parley.name");
   createName.value = lastName;
   joinName.value = lastName;

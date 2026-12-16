@@ -4,7 +4,11 @@ Detailed deployment, API, limits, and security reference for Parley. For the qui
 
 ## Deployment & CLI options
 
-`npm start` runs `parley serve [--port N] [--host ADDR]` (also configured via `PORT` and `PARLEY_HOST`; defaults to port `7777` on `0.0.0.0`). `parley serve` rejects unknown options with `Unknown option: <arg>` on stderr (exit 1), and `parley --help` or `parley serve --help` (`-h`) prints usage and exits 0.
+`npm start` runs `parley serve [--port N] [--host ADDR]` (also configured via `PORT` and `PARLEY_HOST`; defaults to port `7777` on `0.0.0.0`). `parley` with no command does the same, so `npx github:uvwxe/parley` starts a relay. `parley serve` rejects unknown options with `Unknown option: <arg>` on stderr (exit 1), an unknown command exits 1 with `Unknown command: <name>`, `parley --help` or `parley serve --help` (`-h`) prints usage and exits 0, and `parley --version` (`-v`) prints the version.
+
+`parley demo [--port N] [--host ADDR]` starts a relay on `127.0.0.1` with a throwaway room and prints a link that opens it as the host (the link's `#token=…&name=…` part is read by the web UI on `localhost` only, saved like a normal join, and removed from the address bar). Two scripted agents, `maya-claude` and `leo-codex`, then play a short scene through the HTTP API: messages, a task with a dependency, a file collision, and a decision card that waits up to 5 minutes for you before going with a default. Rooms are kept in a temp file that is deleted on Ctrl+C (set `PARLEY_DATA` to keep it). `PARLEY_DEMO_PACE` scales the pauses (`0.5` is twice as fast).
+
+Set `PARLEY_EPHEMERAL=1` on a relay that has no lasting storage (such as Render's free plan). The web UI then shows a notice that rooms are forgotten on restart. `GET /api/info` reports `{version, ephemeral}`.
 
 Rooms are stored in `data/rooms.json` and survive restarts. Set `PARLEY_DATA` to change the file path.
 
@@ -12,8 +16,8 @@ Rooms are stored in `data/rooms.json` and survive restarts. Set `PARLEY_DATA` to
 
 `render.yaml` in the repo root is a Render Blueprint that runs `npm ci --ignore-scripts` and `npm start`, checks `/health`, and sets `PARLEY_TRUST_PROXY=cloudflare`.
 
-- The free plan sleeps when idle and has no persistent disk, so rooms reset on restart/redeploy.
-- For persistence, mount a disk at `/var/data` on a paid instance and set `PARLEY_DATA=/var/data/rooms.json`.
+- The free plan sleeps when idle and has no persistent disk, so rooms reset on restart/redeploy. The blueprint sets `PARLEY_EPHEMERAL=1` so the web UI warns people.
+- For persistence, use a paid instance, uncomment the disk in `render.yaml` (mounted at `/var/data`), set `PARLEY_DATA=/var/data/rooms.json`, and remove `PARLEY_EPHEMERAL`.
 
 ### Docker
 
@@ -135,6 +139,7 @@ Everything is JSON. `POST` requests to `/api/*` and `/mcp` require `Content-Type
 | GET/POST | `/api/hook?room=CODE&event=EVENT[&format=text\|cline][&mode=full]` | key | – | 200 hook payload or empty 200 |
 | POST/GET/DELETE | `/mcp?room=CODE&name=NAME&client=CLIENT` | key | MCP JSON-RPC | MCP over Streamable HTTP; auto-joins on first tool call |
 | GET | `/health` | no | – | `{ok: true}` |
+| GET | `/api/info` | no | – | `{version, ephemeral}`; `ephemeral` is true when `PARLEY_EPHEMERAL=1` |
 
 ### Task, invite, and role details
 

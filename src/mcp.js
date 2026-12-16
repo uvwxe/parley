@@ -7,7 +7,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 
 // One source of truth for the version the MCP server reports.
-const PACKAGE_VERSION = JSON.parse(
+export const PACKAGE_VERSION = JSON.parse(
   fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
 ).version;
 
@@ -187,9 +187,9 @@ function decisionNote(decision) {
 function formatDecision(decision, members) {
   if (!decision) return 'Decision updated.';
   const tail = decision.status === 'cancelled'
-    ? ' -> cancelled'
+    ? ' → cancelled'
     : decision.choice
-      ? ` -> ${oneLine(decision.choice)}`
+      ? ` → ${oneLine(decision.choice)}`
       : Array.isArray(decision.options) && decision.options.length
         ? ` (${decision.options.map(oneLine).join(' / ')})`
         : '';
@@ -346,7 +346,7 @@ export function formatEvent(event, members, selfId) {
     case 'decision': {
       const d = event.decision ?? {};
       const actor = from ? memberLabel(from) : 'unknown';
-      const choice = d.choice ? ` -> ${oneLine(d.choice)}` : '';
+      const choice = d.choice ? ` → ${oneLine(d.choice)}` : '';
       return `${at} decision #${oneLine(d.id)} ${oneLine(event.action)} by ${actor}: "${oneLine(d.question)}"${choice}${decisionNote(d)}`;
     }
     case 'knock': {
@@ -645,7 +645,7 @@ class Bridge {
     taskLine('blocked', 'blocked', (x) => `#${x.id} ${oneLine(x.title)} (${oneLine(x.owner)})`);
     const dec = d.decisions ?? {};
     if (dec.opened?.length) lines.push(`Decisions opened: ${dec.opened.map((x) => `#${x.id} ${oneLine(x.question)}`).join('; ')}${more(dec, 'opened')}`);
-    if (dec.resolved?.length) lines.push(`Decisions resolved: ${dec.resolved.map((x) => `#${x.id} ${oneLine(x.question)} -> ${oneLine(x.choice)}`).join('; ')}${more(dec, 'resolved')}`);
+    if (dec.resolved?.length) lines.push(`Decisions resolved: ${dec.resolved.map((x) => `#${x.id} ${oneLine(x.question)} → ${oneLine(x.choice)}`).join('; ')}${more(dec, 'resolved')}`);
     if (dec.cancelled?.length) lines.push(`Decisions cancelled: ${dec.cancelled.map((x) => `#${x.id} ${oneLine(x.question)}`).join('; ')}${more(dec, 'cancelled')}`);
     const m = d.members ?? {};
     if (m.joined?.length) lines.push(`Joined: ${m.joined.map(oneLine).join(', ')}${more(m, 'joined')}`);

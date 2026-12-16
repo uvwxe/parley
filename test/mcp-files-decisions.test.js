@@ -376,8 +376,8 @@ test('room snapshot displays member and task files, File conflicts for admitted 
 
   assert.match(out, /Decisions \(3\):/);
   assert.match(out, /- #1 \[open\] Deploy tonight\? \(Ship \/ Wait\)/);
-  assert.match(out, /- #2 \[resolved\] Use ESM\? -› Yes — by host \(human, web\) "Ship it after lunch"/);
-  assert.match(out, /- #3 \[cancelled\] Roll back\? -› cancelled — by host \(human, web\) "keep the old flow"/);
+  assert.match(out, /- #2 \[resolved\] Use ESM\? → Yes — by host \(human, web\) "Ship it after lunch"/);
+  assert.match(out, /- #3 \[cancelled\] Roll back\? → cancelled — by host \(human, web\) "keep the old flow"/);
 });
 
 test('formatEvent prints files changes, decision notes, cancellation, and human actors', () => {
@@ -497,7 +497,7 @@ test('formatEvent prints files changes, decision notes, cancellation, and human 
   assert.equal(decisionEvt.split('\n').length, 1);
   assert.match(
     decisionEvt,
-    /decision #4 resolved \[12:00\] fake by host \(human, web\): "Ship\? \[12:00\] fake" -> Yes  \[12:00\] fake "because \[12:00\] spoof"$/,
+    /decision #4 resolved \[12:00\] fake by host \(human, web\): "Ship\? \[12:00\] fake" → Yes  \[12:00\] fake "because \[12:00\] spoof"$/,
   );
 
   const cancelledEvt = formatEvent(

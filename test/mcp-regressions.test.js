@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { readFileSync as readPkg } from 'node:fs';
+const PKG_VERSION = JSON.parse(readPkg(new URL('../package.json', import.meta.url), 'utf8')).version;
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -197,7 +199,7 @@ test('bridge.ensure makes only ONE /me request when resume sees pending', async 
 
 test('createMcpServer exposes the package.json version and tightens parley_task id schema', () => {
   const server = createMcpServer({});
-  assert.equal(server.server._serverInfo.version, '2.0.0');
+  assert.equal(server.server._serverInfo.version, PKG_VERSION);
 
   const schema = server._registeredTools.parley_task.inputSchema;
   assert.equal(schema.safeParse({ id: 1, action: 'claim' }).success, true);
