@@ -2718,3 +2718,82 @@ kbd {
     scroll-behavior: auto !important;
   }
 }
+
+/* Phone and chat alerts, admin log, delete room (2.2.0) */
+.menu-item-danger {
+  color: var(--red);
+}
+
+.btn-danger {
+  border-color: var(--red);
+  background: var(--red);
+  color: #fff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.notify-form,
+.delete-form {
+  display: grid;
+  gap: var(--s-3);
+}
+
+.notify-current {
+  font-size: var(--fs-13);
+}
+
+.notify-current:empty {
+  display: none;
+}
+
+.notify-current.is-error {
+  color: var(--red);
+}
+
+.notify-events {
+  display: grid;
+  gap: var(--s-2);
+  margin: 0;
+  padding: var(--s-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-13);
+}
+
+.notify-events legend {
+  padding: 0 var(--s-1);
+  color: var(--muted);
+}
+
+.notify-events label {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.audit-list {
+  display: grid;
+  gap: var(--s-2);
+  max-height: 55vh;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.audit-item {
+  display: grid;
+  gap: 2px;
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-13);
+  overflow-wrap: anywhere;
+}
+
+.audit-meta {
+  color: var(--faint);
+  font-size: var(--fs-12);
+}

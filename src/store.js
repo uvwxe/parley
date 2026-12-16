@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ALERT_EVENTS, ALERT_FORMATS, AlertError, detectFormat, maskAlertUrl, validateAlertUrl } from './alerts.js';
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_EVENTS = 2000;
@@ -351,6 +352,61 @@ function isLoadedDecision(decision) {
   );
 }
 
+const AUDIT_MAX = 200;
+const AUDIT_ACTIONS = new Set([
+  'room_claimed', 'admit', 'deny', 'remove', 'promote', 'demote', 'invite_created', 'invite_revoked',
+  'locked', 'unlocked', 'settings', 'decision_resolved', 'decision_cancelled', 'alert_set', 'alert_removed',
+]);
+
+function normalizeAudit(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (entry) =>
+        entry && typeof entry === 'object' && typeof entry.ts === 'string' && AUDIT_ACTIONS.has(entry.action),
+    )
+    .slice(-AUDIT_MAX)
+    .map((entry) => ({
+      ts: entry.ts,
+      action: entry.action,
+      by: typeof entry.by === 'string' ? entry.by : null,
+      byName: typeof entry.byName === 'string' ? entry.byName : '',
+      ...(typeof entry.target === 'string' ? { target: entry.target } : {}),
+      ...(typeof entry.detail === 'string' ? { detail: entry.detail } : {}),
+    }));
+}
+
+function normalizeAlert(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  try {
+    const url = validateAlertUrl(raw.url);
+    const format = ALERT_FORMATS.includes(raw.format) ? raw.format : detectFormat(url);
+    const events = Array.isArray(raw.events) ? raw.events.filter((event) => ALERT_EVENTS.includes(event)) : [...ALERT_EVENTS];
+    return {
+      url,
+      format,
+      events,
+      createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : now(),
+      lastSentAt: typeof raw.lastSentAt === 'string' ? raw.lastSentAt : null,
+      lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function publicAlert(alert) {
+  if (!alert) return null;
+  return {
+    url: maskAlertUrl(alert.url),
+    format: alert.format,
+    events: [...alert.events],
+    createdAt: alert.createdAt,
+    lastSentAt: alert.lastSentAt,
+    lastError: alert.lastError,
+  };
+}
+
 function normalizeRoom(raw) {
   if (!raw || typeof raw !== 'object' || typeof raw.code !== 'string') return null;
   const members = Array.isArray(raw.members)
@@ -439,6 +495,8 @@ function normalizeRoom(raw) {
     tasks,
     decisions,
     events,
+    audit: normalizeAudit(raw.audit),
+    alert: normalizeAlert(raw.alert),
     seq: Number.isFinite(raw.seq) ? raw.seq : 0,
   };
   const lastEventSeq = room.events.reduce(
@@ -530,6 +588,8 @@ export class Store {
     this.lastBackupMs = 0;
     this.backupDue = false;
     this.trimActive = false;
+    // Called with (room, event) after every event; alerts hook in here.
+    this.listeners = new Set();
     this.load();
   }
 
@@ -683,13 +743,13 @@ export class Store {
       let trimmed = false;
       if (total > this.limits.maxPersistBytes) {
         const target = this.limits.maxPersistBytes * 0.9;
-        // Halve the largest room's data (events first, then tasks) until the store fits;
+        // Halve the largest room's data (events, then the admin log, then tasks) until it fits;
         // never refuse to save.
         while (total > target) {
           let largest = -1;
           for (let i = 0; i < rooms.length; i += 1) {
             const room = rooms[i];
-            if (!room.events.length && !room.tasks.length && !room.decisions.length) continue;
+            if (!room.events.length && !room.audit.length && !room.tasks.length && !room.decisions.length) continue;
             if (largest < 0 || sizes[i] > sizes[largest]) largest = i;
           }
           if (largest < 0) break;
@@ -698,6 +758,8 @@ export class Store {
             room.events.splice(0, room.events.length - Math.floor(room.events.length / 2));
             // The running byte count no longer matches: recompute lazily on the next emit.
             this.eventBytes.delete(room);
+          } else if (room.audit.length) {
+            room.audit.splice(0, Math.ceil(room.audit.length / 2));
           } else if (room.tasks.length) {
             this.trimTasks(room);
           } else {
@@ -977,6 +1039,8 @@ export class Store {
       decisions: [],
       nextDecisionId: 1,
       events: [],
+      audit: [],
+      alert: null,
       seq: 0,
     };
     const created = { code, name: room.name, repo: room.repo, ownerKey };
@@ -1101,6 +1165,7 @@ export class Store {
     }
     room.members.push(member);
     this.emit(room, admitted ? 'join' : 'knock', member.id, { member: this.publicMember(room, member) });
+    if (claiming) this.audit(room, member, 'room_claimed');
     return this.joinResponse(room, member, plainToken);
   }
 
@@ -1342,6 +1407,11 @@ export class Store {
       changed.repo = nextRepo;
     }
     this.emit(room, 'settings', member.id, changed);
+    this.audit(room, member, 'settings', {
+      detail: Object.entries(changed)
+        .map(([key, value]) => `${key}: ${value ?? 'none'}`)
+        .join('; '),
+    });
     return {
       code: room.code,
       name: room.name,
@@ -1363,6 +1433,7 @@ export class Store {
     const [removed] = room.invites.splice(idx, 1);
     this.backupDue = true;
     this.emit(room, 'settings', member.id, { inviteRevoked: removed.name, adminOnly: true });
+    this.audit(room, member, 'invite_revoked', { target: removed.name });
     return { revoked: true, name: removed.name };
   }
 
@@ -1629,6 +1700,10 @@ export class Store {
     decision.resolvedBy = member.id;
     decision.resolvedAt = resolvedTs;
     this.emit(room, 'decision', member.id, { decision: eventDecision(decision), action: status });
+    this.audit(room, member, status === 'cancelled' ? 'decision_cancelled' : 'decision_resolved', {
+      target: `#${decision.id} ${decision.question}`.slice(0, 200),
+      ...(nextChoice ? { detail: nextChoice } : {}),
+    });
     return decision;
   }
 
@@ -1647,7 +1722,120 @@ export class Store {
     this.enforceEventBudget(room, event);
     this.resolveWaiters(room);
     this.save(room);
+    for (const listener of this.listeners) {
+      try {
+        listener(room, event);
+      } catch (error) {
+        console.error(`parley: event listener failed: ${error?.message}`);
+      }
+    }
     return event;
+  }
+
+  onEvent(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  // The admin activity log: who let someone in, removed them, changed roles, invites, settings,
+  // alerts, or settled a decision. Stored with the room, newest last, capped at AUDIT_MAX.
+  audit(room, actor, action, { target, detail } = {}) {
+    room.audit.push({
+      ts: now(),
+      action,
+      by: actor?.id ?? null,
+      byName: actor?.name ?? '',
+      ...(target ? { target: String(target) } : {}),
+      ...(detail ? { detail: String(detail) } : {}),
+    });
+    if (room.audit.length > AUDIT_MAX) room.audit.splice(0, room.audit.length - AUDIT_MAX);
+    this.markDirty(room);
+    this.save(room);
+  }
+
+  getAudit(code, token) {
+    const { room } = this.requireAdmin(code, token);
+    return { entries: room.audit.map((entry) => ({ ...entry })) };
+  }
+
+  getAlert(code, token) {
+    const { room } = this.requireOwner(code, token);
+    return { alert: publicAlert(room.alert), events: [...ALERT_EVENTS], formats: [...ALERT_FORMATS] };
+  }
+
+  // Owner only: the alert URL is a secret that lets anyone post to the owner's channel.
+  setAlert(code, token, { url, format, events } = {}) {
+    const { room, member } = this.requireOwner(code, token);
+    let cleanUrl;
+    try {
+      cleanUrl = validateAlertUrl(url);
+    } catch (error) {
+      if (error instanceof AlertError) throw new ApiError(400, error.code);
+      throw error;
+    }
+    if (format !== undefined && format !== null && format !== '' && !ALERT_FORMATS.includes(format)) {
+      throw new ApiError(400, 'invalid_alert_format');
+    }
+    let cleanEvents = [...ALERT_EVENTS];
+    if (events !== undefined) {
+      if (!Array.isArray(events) || events.some((event) => !ALERT_EVENTS.includes(event))) {
+        throw new ApiError(400, 'invalid_alert_events');
+      }
+      cleanEvents = ALERT_EVENTS.filter((event) => events.includes(event));
+      if (!cleanEvents.length) throw new ApiError(400, 'invalid_alert_events');
+    }
+    room.alert = {
+      url: cleanUrl,
+      format: format || detectFormat(cleanUrl),
+      events: cleanEvents,
+      createdAt: now(),
+      lastSentAt: null,
+      lastError: null,
+    };
+    this.backupDue = true;
+    this.audit(room, member, 'alert_set', { detail: `${room.alert.format}: ${cleanEvents.join(', ')}` });
+    return { alert: publicAlert(room.alert) };
+  }
+
+  clearAlert(code, token) {
+    const { room, member } = this.requireOwner(code, token);
+    if (room.alert) {
+      room.alert = null;
+      this.backupDue = true;
+      this.audit(room, member, 'alert_removed');
+    }
+    return { alert: null };
+  }
+
+  // Only the alert object that was used is updated, so a result arriving after the owner
+  // replaced or removed the alert does not touch the new one.
+  recordAlertResult(code, alert, error) {
+    const room = this.rooms.get(String(code).toUpperCase());
+    if (!room || room.alert !== alert) return;
+    if (error) alert.lastError = error;
+    else {
+      alert.lastSentAt = now();
+      alert.lastError = null;
+    }
+    this.markDirty(room);
+    this.save(room);
+  }
+
+  // Owner only, and the room code must be typed back so a stray request cannot do it.
+  // Everyone's next request gets 404; open long-polls are woken so they end at once.
+  deleteRoom(code, token, { confirm } = {}) {
+    const { room } = this.requireOwner(code, token);
+    if (typeof confirm !== 'string' || confirm.trim().toUpperCase() !== room.code) {
+      throw new ApiError(400, 'confirm_code');
+    }
+    this.rooms.delete(room.code);
+    const waiters = this.waiters.get(room.code);
+    this.waiters.delete(room.code);
+    for (const waiter of [...(waiters ?? [])]) waiter.cancel();
+    // The .bak must not bring the room back after a restart.
+    this.backupDue = true;
+    this.save();
+    return { deleted: room.code };
   }
 
   // Drops the oldest events while the room exceeds the per-room byte cap or MAX_EVENTS.
@@ -2053,6 +2241,7 @@ export class Store {
       }
       target.role = 'admin';
       this.emit(room, 'role', actor.id, { member: this.publicMember(room, target), by: actor.id });
+      this.audit(room, actor, 'promote', { target: target.name });
       return { member: this.publicMember(room, target) };
     }
 
@@ -2063,6 +2252,7 @@ export class Store {
       dropInvitesBy(room, target.id);
       this.backupDue = true;
       this.emit(room, 'role', actor.id, { member: this.publicMember(room, target), by: actor.id });
+      this.audit(room, actor, 'demote', { target: target.name });
       return { member: this.publicMember(room, target) };
     }
 
@@ -2073,6 +2263,7 @@ export class Store {
       target.hookSeq = room.seq;
       delete target.knockSource;
       this.emit(room, 'join', target.id, { member: this.publicMember(room, target) });
+      this.audit(room, actor, 'admit', { target: target.name, detail: target.kind });
       return { member: this.publicMember(room, target) };
     }
 
@@ -2089,6 +2280,7 @@ export class Store {
       by: actor.id,
       adminOnly: target.state === 'pending',
     });
+    this.audit(room, actor, action === 'deny' || target.state === 'pending' ? 'deny' : 'remove', { target: target.name });
     // Nobody else may release a claim, so a removed member's claimed tasks would stay stuck forever.
     if (target.state === 'admitted') {
       for (const task of room.tasks) {
@@ -2114,6 +2306,7 @@ export class Store {
     room.locked = locked;
     this.backupDue = true;
     this.emit(room, 'settings', member.id, { locked });
+    this.audit(room, member, locked ? 'locked' : 'unlocked');
     return { locked };
   }
 
@@ -2147,7 +2340,7 @@ export class Store {
       expiresAt,
       createdBy: member.id,
     });
-    this.save(room);
+    this.audit(room, member, 'invite_created', { target: seatName, detail: client || 'agent' });
     return { key, name: seatName, client, expiresAt };
   }
 }

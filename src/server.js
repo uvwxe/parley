@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { PACKAGE_VERSION, createBridge, createMcpServer, formatEvent, wrapUntrusted } from './mcp.js';
+import { createAlerter } from './alerts.js';
 import { ApiError, createStore } from './store.js';
 
 const MAX_BODY = 64 * 1024;
@@ -112,9 +113,11 @@ function requestHostname(req) {
   return raw.replace(/:\d*$/, '');
 }
 
-export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey, allowedHosts } = {}) {
+export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey, allowedHosts, alerts = {} } = {}) {
   const config = { ...DEFAULT_LIMITS, ...limits };
   const store = createStore({ dataFile, limits: config });
+  const alerter = createAlerter({ store, ...alerts });
+  store.onEvent(alerter.handle);
   const sessions = new Map();
   const rate = new Map();
   const context = {
@@ -130,6 +133,7 @@ export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey,
     rate,
     lastRateSweep: 0,
     internalSecret: crypto.randomBytes(24).toString('hex'),
+    alerter,
   };
   const expired = store.sweepInactive();
   if (expired) console.error(`parley: removed ${expired} inactive room(s)`);
@@ -231,7 +235,7 @@ async function handle(req, res, store, context) {
     if (req.method !== 'GET') throw new ApiError(404, 'not_found');
     // Public, unauthenticated facts the landing page needs: which version runs, and whether
     // this relay forgets rooms on restart (e.g. a free host with no disk).
-    sendJson(res, 200, { version: PACKAGE_VERSION, ephemeral: isEphemeral() });
+    sendJson(res, 200, { version: PACKAGE_VERSION, ephemeral: isEphemeral(), alerts: context.alerter.enabled });
     return;
   }
 
@@ -304,8 +308,29 @@ async function handleApi(req, res, store, url, parts, context) {
   const token = bearerToken(req);
 
   if (!sub) {
+    if (req.method === 'DELETE') return sendJson(res, 200, store.deleteRoom(code, token, await readJson(req)));
     if (req.method !== 'GET') throw new ApiError(404, 'not_found');
     return sendJson(res, 200, store.getRoom(code, token));
+  }
+
+  if (sub === 'audit' && !rawId) {
+    if (req.method !== 'GET') throw new ApiError(404, 'not_found');
+    return sendJson(res, 200, store.getAudit(code, token));
+  }
+
+  if (sub === 'alert' && !rawId) {
+    if (req.method === 'GET') return sendJson(res, 200, store.getAlert(code, token));
+    if (req.method === 'DELETE') return sendJson(res, 200, store.clearAlert(code, token));
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    if (!context.alerter.enabled) throw new ApiError(403, 'alerts_disabled');
+    return sendJson(res, 200, store.setAlert(code, token, await readJson(req)));
+  }
+
+  if (sub === 'alert' && rawId === 'test') {
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    const { room } = store.requireOwner(code, token);
+    const result = await context.alerter.test(room);
+    return sendJson(res, result.ok ? 200 : 502, result);
   }
 
   // Pending members poll this until an admin admits (or denies, which makes it 401) them.
