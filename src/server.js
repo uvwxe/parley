@@ -5,7 +5,8 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { createBridge, createMcpServer, formatEvent, wrapUntrusted } from './mcp.js';
+import { PACKAGE_VERSION, createBridge, createMcpServer, formatEvent, wrapUntrusted } from './mcp.js';
+import { createAlerter } from './alerts.js';
 import { ApiError, createStore } from './store.js';
 
 const MAX_BODY = 64 * 1024;
@@ -16,6 +17,10 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const HOOK_MAX_LINES = 20;
 const HOOK_MAX_LINE = 400;
 const HOOK_LOG_INTERVAL_MS = 60 * 1000;
+export function isEphemeral(env = process.env) {
+  return /^(1|true|yes)$/i.test(String(env.PARLEY_EPHEMERAL || '').trim());
+}
+
 const PUBLIC_DIR = path.resolve(fileURLToPath(new URL('../public/', import.meta.url)));
 
 const DEFAULT_LIMITS = {
@@ -87,9 +92,32 @@ function resolveTrustProxy(option) {
   return trust && process.env.RENDER === 'true' ? 'cloudflare' : trust;
 }
 
-export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey } = {}) {
+// PARLEY_ALLOWED_HOSTS: comma-separated host names the relay answers to (no ports). When set,
+// a request for any other Host gets 421, which stops DNS-rebinding pages from talking to a relay
+// on localhost. Unset means any Host is accepted, as before.
+export function parseAllowedHosts(value) {
+  if (Array.isArray(value)) value = value.join(',');
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const hosts = value
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase().replace(/^\[|\]$/g, ''))
+    .filter(Boolean);
+  return hosts.length ? hosts : null;
+}
+
+export const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '::1'];
+
+function requestHostname(req) {
+  const raw = String(req.headers.host ?? '').trim().toLowerCase();
+  if (raw.startsWith('[')) return raw.slice(1, raw.indexOf(']') > 0 ? raw.indexOf(']') : undefined);
+  return raw.replace(/:\d*$/, '');
+}
+
+export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey, allowedHosts, alerts = {} } = {}) {
   const config = { ...DEFAULT_LIMITS, ...limits };
   const store = createStore({ dataFile, limits: config });
+  const alerter = createAlerter({ store, ...alerts });
+  store.onEvent(alerter.handle);
   const sessions = new Map();
   const rate = new Map();
   const context = {
@@ -100,10 +128,12 @@ export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey 
     limits: config,
     trustProxy: resolveTrustProxy(trustProxy),
     allowQueryKey: resolveAllowQueryKey(allowQueryKey),
+    allowedHosts: parseAllowedHosts(allowedHosts ?? process.env.PARLEY_ALLOWED_HOSTS),
     queryKeyWarned: false,
     rate,
     lastRateSweep: 0,
     internalSecret: crypto.randomBytes(24).toString('hex'),
+    alerter,
   };
   const expired = store.sweepInactive();
   if (expired) console.error(`parley: removed ${expired} inactive room(s)`);
@@ -149,8 +179,8 @@ export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey 
   return server;
 }
 
-export function startServer({ port, dataFile, host } = {}) {
-  const server = createServer({ dataFile });
+export function startServer({ port, dataFile, host, allowedHosts } = {}) {
+  const server = createServer({ dataFile, allowedHosts });
   const configured = port === undefined || port === null || port === ''
     ? process.env.PORT
     : port;
@@ -189,6 +219,23 @@ async function handle(req, res, store, context) {
   if (url.pathname === '/health') {
     if (req.method !== 'GET') throw new ApiError(404, 'not_found');
     sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  // The in-process MCP bridge always calls 127.0.0.1 and proves itself with the secret header.
+  if (
+    context.allowedHosts &&
+    !context.allowedHosts.includes(requestHostname(req)) &&
+    !isInternal(req, context.internalSecret)
+  ) {
+    throw new ApiError(421, 'unknown_host');
+  }
+
+  if (url.pathname === '/api/info') {
+    if (req.method !== 'GET') throw new ApiError(404, 'not_found');
+    // Public, unauthenticated facts the landing page needs: which version runs, and whether
+    // this relay forgets rooms on restart (e.g. a free host with no disk).
+    sendJson(res, 200, { version: PACKAGE_VERSION, ephemeral: isEphemeral(), alerts: context.alerter.enabled });
     return;
   }
 
@@ -261,8 +308,29 @@ async function handleApi(req, res, store, url, parts, context) {
   const token = bearerToken(req);
 
   if (!sub) {
+    if (req.method === 'DELETE') return sendJson(res, 200, store.deleteRoom(code, token, await readJson(req)));
     if (req.method !== 'GET') throw new ApiError(404, 'not_found');
     return sendJson(res, 200, store.getRoom(code, token));
+  }
+
+  if (sub === 'audit' && !rawId) {
+    if (req.method !== 'GET') throw new ApiError(404, 'not_found');
+    return sendJson(res, 200, store.getAudit(code, token));
+  }
+
+  if (sub === 'alert' && !rawId) {
+    if (req.method === 'GET') return sendJson(res, 200, store.getAlert(code, token));
+    if (req.method === 'DELETE') return sendJson(res, 200, store.clearAlert(code, token));
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    if (!context.alerter.enabled) throw new ApiError(403, 'alerts_disabled');
+    return sendJson(res, 200, store.setAlert(code, token, await readJson(req)));
+  }
+
+  if (sub === 'alert' && rawId === 'test') {
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    const { room } = store.requireOwner(code, token);
+    const result = await context.alerter.test(room);
+    return sendJson(res, result.ok ? 200 : 502, result);
   }
 
   // Pending members poll this until an admin admits (or denies, which makes it 401) them.
@@ -520,35 +588,44 @@ function requestIp(req, { trustProxy, internalSecret }) {
   return clientIp(req, trustProxy);
 }
 
+const RATE_OVERFLOW = 'overflow';
+const RATE_OVERFLOW_FACTOR = 20;
+
 function enforceRate(req, res, context, bucket) {
   const { limits, rate } = context;
   const ip = requestIp(req, context);
 
   const spec = RATE_WINDOWS[bucket];
   const nowMs = Date.now();
-  const key = `${bucket}:${ip}`;
+  let key = `${bucket}:${ip}`;
+  let limit = limits[spec.limit];
   let entry = rate.get(key);
-  if (!entry || entry.resetAt <= nowMs) {
-    if (!rate.has(key) && rate.size >= limits.maxRateEntries) {
-      // Sweep expired entries at most once per 10 s so a full map under flood stays O(1).
-      if (nowMs - context.lastRateSweep >= 10_000) {
-        context.lastRateSweep = nowMs;
-        for (const [candidate, candidateEntry] of rate) {
-          if (candidateEntry.resetAt <= nowMs) rate.delete(candidate);
-        }
-      }
-      while (rate.size >= limits.maxRateEntries) {
-        const oldest = rate.keys().next().value;
-        if (oldest === undefined) break;
-        rate.delete(oldest);
+  if (!entry && rate.size >= limits.maxRateEntries) {
+    // Sweep expired entries at most once per 10 s so a full map under flood stays O(1).
+    if (nowMs - context.lastRateSweep >= 10_000) {
+      context.lastRateSweep = nowMs;
+      for (const [candidate, candidateEntry] of rate) {
+        if (candidateEntry.resetAt <= nowMs) rate.delete(candidate);
       }
     }
+    if (rate.size >= limits.maxRateEntries) {
+      // Still full: live counters are never evicted, or a flood of addresses would reset a
+      // client's own count. New addresses share one overflow counter with a larger limit instead.
+      key = `${bucket}:${RATE_OVERFLOW}`;
+      limit *= RATE_OVERFLOW_FACTOR;
+      entry = rate.get(key);
+      if (!entry) {
+        const oldest = rate.keys().next().value;
+        if (oldest !== undefined) rate.delete(oldest);
+      }
+    }
+  }
+  if (!entry || entry.resetAt <= nowMs) {
     entry = { count: 0, resetAt: nowMs + spec.windowMs };
     rate.set(key, entry);
   }
   entry.count += 1;
 
-  const limit = limits[spec.limit];
   if (entry.count <= limit) return;
   const retryAfter = Math.max(1, Math.ceil((entry.resetAt - nowMs) / 1000));
   res.setHeader('Retry-After', String(retryAfter));
@@ -883,15 +960,41 @@ async function readJson(req, { allowArray = false } = {}) {
   let size = 0;
   let tooLarge = false;
 
-  for await (const chunk of req) {
-    if (tooLarge) continue;
-    size += chunk.length;
-    if (size > MAX_BODY) {
-      tooLarge = true;
-      chunks.length = 0;
-      continue;
-    }
-    chunks.push(chunk);
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > MAX_BODY) tooLarge = true;
+  if (!tooLarge && !req.readableEnded) {
+    // Stop reading at the limit: draining a huge upload would keep the server busy for nothing.
+    // The stream is paused, not destroyed, so the 413 still reaches the client before the
+    // connection closes (fail() sends Connection: close).
+    tooLarge = await new Promise((resolve, reject) => {
+      const onData = (chunk) => {
+        size += chunk.length;
+        if (size > MAX_BODY) {
+          cleanup();
+          req.pause();
+          chunks.length = 0;
+          resolve(true);
+          return;
+        }
+        chunks.push(chunk);
+      };
+      const onEnd = () => {
+        cleanup();
+        resolve(false);
+      };
+      const onError = (error) => {
+        cleanup();
+        reject(error);
+      };
+      const cleanup = () => {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+      };
+      req.on('data', onData);
+      req.on('end', onEnd);
+      req.on('error', onError);
+    });
   }
 
   if (tooLarge) throw new ApiError(413, 'payload_too_large');
@@ -996,6 +1099,8 @@ function sendJson(res, status, data) {
 function fail(res, error) {
   if (res.writableEnded || res.destroyed) return;
   if (error instanceof ApiError) {
+    // The rest of an oversized body is never read: close the connection once the answer is sent.
+    if (error.status === 413) res.setHeader('Connection', 'close');
     sendJson(res, error.status, { error: error.code, ...error.extra });
     return;
   }

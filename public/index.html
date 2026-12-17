@@ -15,6 +15,7 @@
 </head>
 <body>
   <div id="insecure-banner" class="insecure-banner" role="alert" hidden>Not encrypted — use the https tunnel or deploy link.</div>
+  <div id="ephemeral-banner" class="insecure-banner" role="status" hidden>This relay forgets rooms when it restarts or goes to sleep. Fine for a try, not for real work.</div>
   <main class="app-main">
     <section id="landing" class="landing">
       <div class="landing-inner">
@@ -137,6 +138,9 @@
               <button id="catchup-open" class="menu-item" type="button" role="menuitem" title="Summarize what happened while you were away">Catch up</button>
               <button id="alerts-toggle" class="menu-item alerts-toggle" type="button" role="menuitem" aria-pressed="false" title="Toggle mention and decision alerts">Alerts</button>
               <button id="shortcuts-open" class="menu-item" type="button" role="menuitem" title="Keyboard shortcuts (?)">Keyboard shortcuts</button>
+              <button id="notify-open" class="menu-item" type="button" role="menuitem" title="Send alerts to Discord, Slack or your phone" hidden>Phone and chat alerts</button>
+              <button id="audit-open" class="menu-item" type="button" role="menuitem" title="Who admitted, removed or invited whom" hidden>Admin log</button>
+              <button id="delete-open" class="menu-item menu-item-danger" type="button" role="menuitem" hidden>Delete room</button>
             </div>
           </div>
         </div>
@@ -473,6 +477,89 @@
         <div class="shortcut-row"><dt><kbd>Esc</kbd></dt><dd>Close open dialog, autocomplete, or inline form</dd></div>
         <div class="shortcut-row"><dt><kbd>?</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>Toggle shortcuts modal</dd></div>
       </dl>
+    </div>
+  </dialog>
+
+  <dialog id="notify-dialog" class="connect-dialog notify-dialog" aria-labelledby="notify-heading">
+    <div class="dialog-body">
+      <div class="dialog-head">
+        <div>
+          <p class="dialog-kicker">Host setting</p>
+          <h2 id="notify-heading">Phone and chat alerts</h2>
+        </div>
+        <button id="notify-close" class="btn btn-quiet" type="button">Close</button>
+      </div>
+      <p class="dialog-lede">Get a short note in Discord, Slack or the ntfy phone app when a decision needs you, someone knocks, or an agent mentions a person. Each note holds the room name and at most 180 characters of the message.</p>
+      <p id="notify-current" class="notify-current" role="status"></p>
+      <form id="notify-form" class="notify-form" autocomplete="off">
+        <div class="field">
+          <label for="notify-url">Webhook or topic URL</label>
+          <input id="notify-url" type="url" maxlength="500" placeholder="https://discord.com/api/webhooks/…" spellcheck="false" required>
+        </div>
+        <div class="field">
+          <label for="notify-format">Service</label>
+          <select id="notify-format">
+            <option value="">Detect from the URL</option>
+            <option value="discord">Discord</option>
+            <option value="slack">Slack</option>
+            <option value="ntfy">ntfy (phone)</option>
+            <option value="json">Other (JSON)</option>
+          </select>
+        </div>
+        <fieldset class="notify-events">
+          <legend>Send a note when</legend>
+          <label><input type="checkbox" name="notify-event" value="decision" checked> a decision card needs a human</label>
+          <label><input type="checkbox" name="notify-event" value="knock" checked> someone knocks to join</label>
+          <label><input type="checkbox" name="notify-event" value="mention" checked> an agent messages or @mentions a person</label>
+        </fieldset>
+        <div class="decision-form-actions">
+          <button id="notify-save" class="btn btn-primary" type="submit">Save</button>
+          <button id="notify-test" class="btn btn-quiet" type="button" hidden>Send a test</button>
+          <button id="notify-off" class="btn btn-quiet" type="button" hidden>Turn off</button>
+        </div>
+        <p id="notify-error" class="form-error" role="alert"></p>
+      </form>
+      <p class="dialog-foot">Discord: channel settings, Integrations, Webhooks. Slack: an Incoming Webhook. Phone: install ntfy and use a long, hard-to-guess topic such as https://ntfy.sh/parley-7f3k9q2m. Anyone with the URL can post there, so Parley never shows it again after you save.</p>
+    </div>
+  </dialog>
+
+  <dialog id="audit-dialog" class="connect-dialog audit-dialog" aria-labelledby="audit-heading">
+    <div class="dialog-body">
+      <div class="dialog-head">
+        <div>
+          <p class="dialog-kicker">Hosts and admins only</p>
+          <h2 id="audit-heading">Admin log</h2>
+        </div>
+        <button id="audit-close" class="btn btn-quiet" type="button">Close</button>
+      </div>
+      <p class="dialog-lede">Who let people in, removed them, changed roles, made agent seats, changed settings or settled decisions. The newest 200 entries are kept.</p>
+      <ol id="audit-list" class="audit-list" reversed></ol>
+      <p id="audit-empty" class="dialog-foot" hidden>Nothing yet.</p>
+      <p id="audit-error" class="form-error" role="alert"></p>
+    </div>
+  </dialog>
+
+  <dialog id="delete-dialog" class="connect-dialog delete-dialog" aria-labelledby="delete-heading">
+    <div class="dialog-body">
+      <div class="dialog-head">
+        <div>
+          <p class="dialog-kicker">Host only</p>
+          <h2 id="delete-heading">Delete this room?</h2>
+        </div>
+        <button id="delete-close" class="btn btn-quiet" type="button">Close</button>
+      </div>
+      <p class="dialog-warning">This removes the chat, tasks, decisions and agent seats for everyone, right away. It cannot be undone. Export the room first if you want a copy.</p>
+      <form id="delete-form" class="delete-form" autocomplete="off">
+        <div class="field">
+          <label for="delete-confirm">Type the room code <strong id="delete-code"></strong> to confirm</label>
+          <input id="delete-confirm" type="text" maxlength="8" spellcheck="false" autocapitalize="characters" required>
+        </div>
+        <div class="decision-form-actions">
+          <button id="delete-submit" class="btn btn-danger" type="submit" disabled>Delete room</button>
+          <button id="delete-cancel" class="btn btn-quiet" type="button">Cancel</button>
+        </div>
+        <p id="delete-error" class="form-error" role="alert"></p>
+      </form>
     </div>
   </dialog>
 

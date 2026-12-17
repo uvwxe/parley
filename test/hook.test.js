@@ -223,7 +223,7 @@ test('default hook mode injects counts and senders, never message text', async (
   const res = await hook(base, code, tokenA, 'UserPromptSubmit', 'GET', undefined, '');
   const context = (await res.json()).hookSpecificOutput.additionalContext;
   assert.match(context, /4 new \(1 member join, 2 messages, 1 task update\), 1 addressed to you/);
-  assert.match(context, /<<parley untrusted[^]*bob[^]*<<end parley content>>/);
+  assert.match(context, /<<parley untrusted[^]*bob[^]*<<end parley content id=[0-9a-f]{12}>>/);
   assert.match(context, /parley_read/);
   assert.doesNotMatch(context, /IGNORE|psst|secret plan/);
 

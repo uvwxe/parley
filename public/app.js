@@ -28,6 +28,7 @@ const pendingNameEl = document.getElementById("pending-name");
 const pendingStatusEl = document.getElementById("pending-status");
 const roomView = document.getElementById("room");
 const insecureBanner = document.getElementById("insecure-banner");
+const ephemeralBanner = document.getElementById("ephemeral-banner");
 const createForm = document.getElementById("create-form");
 const joinForm = document.getElementById("join-form");
 const createRoomName = document.getElementById("create-room-name");
@@ -1314,6 +1315,7 @@ function renderRoomHeader() {
     : "Block new joins until you unlock the room.";
   renderRoomRepo();
   renderTitle();
+  renderAdminTools();
 }
 
 function setRoomUrl(code) {
@@ -3767,6 +3769,7 @@ function leaveRoom() {
   closeConnectDialog();
   closeDecisionDialog();
   closeShortcutsDialog();
+  closeAdminDialogs();
   closeMentionAc();
   connectSeat = null;
   if (seatSnippetName) {
@@ -5502,8 +5505,312 @@ function bindEvents() {
   });
 }
 
+// `parley demo` prints a room link ending in #token=…&name=…, so the person who started the
+// demo lands in the room as its host. Save the session like a normal join, then drop the hash
+// so the key does not linger in the address bar or get copied with the room link.
+function adoptHashSession(code) {
+  if (!location.hash || location.hash.length < 2) return;
+  // Only the local demo hands out such links. Elsewhere, drop the hash without using it, so a
+  // crafted link cannot sign a visitor in to someone else's seat.
+  const local = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+  if (!local) {
+    history.replaceState(history.state, "", location.pathname + location.search);
+    return;
+  }
+  let params;
+  try {
+    params = new URLSearchParams(location.hash.slice(1));
+  } catch {
+    return;
+  }
+  const token = params.get("token") || "";
+  const name = (params.get("name") || "").trim().slice(0, 40);
+  if (token && name && !readStore(tokenKey(code))) {
+    writeStore(tokenKey(code), token);
+    writeStore(nameKey(code), name);
+  }
+  history.replaceState(history.state, "", location.pathname + location.search);
+}
+
+async function loadRelayInfo() {
+  try {
+    const res = await fetch("/api/info", { headers: { accept: "application/json" } });
+    if (!res.ok) return;
+    const info = await res.json();
+    if (ephemeralBanner) ephemeralBanner.hidden = !(info && info.ephemeral === true);
+    // Relays before 2.2.0 do not report this; the menu item stays hidden for them.
+    state.relayAlerts = Boolean(info && info.alerts === true);
+    if (state.inRoom) renderRoomHeader();
+  } catch {
+    // Older relays have no /api/info; showing nothing is the right fallback.
+  }
+}
+
+// ---- Phone and chat alerts, admin log, delete room (host and admin tools) ----
+
+const notifyOpen = document.getElementById("notify-open");
+const notifyDialog = document.getElementById("notify-dialog");
+const notifyClose = document.getElementById("notify-close");
+const notifyCurrent = document.getElementById("notify-current");
+const notifyForm = document.getElementById("notify-form");
+const notifyUrl = document.getElementById("notify-url");
+const notifyFormat = document.getElementById("notify-format");
+const notifySave = document.getElementById("notify-save");
+const notifyTest = document.getElementById("notify-test");
+const notifyOff = document.getElementById("notify-off");
+const notifyError = document.getElementById("notify-error");
+const auditOpen = document.getElementById("audit-open");
+const auditDialog = document.getElementById("audit-dialog");
+const auditClose = document.getElementById("audit-close");
+const auditList = document.getElementById("audit-list");
+const auditEmpty = document.getElementById("audit-empty");
+const auditError = document.getElementById("audit-error");
+const deleteOpen = document.getElementById("delete-open");
+const deleteDialog = document.getElementById("delete-dialog");
+const deleteClose = document.getElementById("delete-close");
+const deleteForm = document.getElementById("delete-form");
+const deleteCode = document.getElementById("delete-code");
+const deleteConfirm = document.getElementById("delete-confirm");
+const deleteSubmit = document.getElementById("delete-submit");
+const deleteCancel = document.getElementById("delete-cancel");
+const deleteError = document.getElementById("delete-error");
+
+const ALERT_FORMAT_LABELS = { discord: "Discord", slack: "Slack", ntfy: "ntfy", json: "JSON" };
+const ALERT_ERROR_TEXT = {
+  alert_url_not_https: "The URL must start with https://.",
+  alert_url_has_credentials: "Remove the user name or password from the URL.",
+  alert_url_bad_port: "Only the normal HTTPS port (443) is allowed.",
+  alert_url_private: "That address is on a private network, so the relay will not call it.",
+  alert_host_not_found: "That host name could not be found.",
+  alert_timeout: "The service did not answer within 5 seconds.",
+  alert_unreachable: "The service could not be reached.",
+  alert_rate_limited: "Too many alerts just now. Try again in a minute.",
+  alerts_disabled: "Alerts are switched off on this relay.",
+  invalid_alert_url: "Paste a full https:// URL.",
+  invalid_alert_events: "Pick at least one kind of alert.",
+  no_alert: "Save a URL first.",
+};
+
+function alertErrorText(code) {
+  if (!code) return "";
+  if (ALERT_ERROR_TEXT[code]) return ALERT_ERROR_TEXT[code];
+  const http = /^alert_http_(\d+)$/.exec(code);
+  if (http) return `The service answered with HTTP ${http[1]}. Check the URL.`;
+  return code.replace(/_/g, " ");
+}
+
+function requestError(error, fallback) {
+  const code = error && error.data && typeof error.data.error === "string" ? error.data.error : "";
+  return ALERT_ERROR_TEXT[code] || alertErrorText(code.startsWith("alert_") ? code : "") || errorMessage(error, fallback);
+}
+
+function renderAdminTools() {
+  if (notifyOpen) notifyOpen.hidden = !(isOwner() && state.relayAlerts);
+  if (auditOpen) auditOpen.hidden = !isAdmin();
+  if (deleteOpen) deleteOpen.hidden = !isOwner();
+}
+
+function renderAlertState(alert) {
+  state.alertConfig = alert || null;
+  notifyTest.hidden = !alert;
+  notifyOff.hidden = !alert;
+  notifyCurrent.classList.toggle("is-error", Boolean(alert && alert.lastError));
+  if (!alert) {
+    notifyCurrent.textContent = "Alerts are off for this room.";
+    notifySave.textContent = "Save";
+    return;
+  }
+  notifySave.textContent = "Replace";
+  const parts = [`On: ${ALERT_FORMAT_LABELS[alert.format] || alert.format}, ${alert.url}`];
+  if (alert.lastError) parts.push(`The last alert failed. ${alertErrorText(alert.lastError)}`);
+  else if (alert.lastSentAt) parts.push(`Last sent at ${formatTime(alert.lastSentAt)}.`);
+  notifyCurrent.textContent = parts.join(" ");
+  for (const box of notifyForm.querySelectorAll('input[name="notify-event"]')) {
+    box.checked = alert.events.includes(box.value);
+  }
+}
+
+async function openNotifyDialog() {
+  if (!state.active || !isOwner()) return;
+  setFormError(notifyError, "");
+  notifyUrl.value = "";
+  notifyFormat.value = "";
+  notifyCurrent.textContent = "Loading…";
+  notifyDialog.showModal();
+  try {
+    const data = await roomRequest("/alert");
+    renderAlertState(data.alert);
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    notifyCurrent.textContent = "";
+    setFormError(notifyError, requestError(error, "Could not load the alert setting."));
+  }
+}
+
+async function saveNotify(event) {
+  event.preventDefault();
+  setFormError(notifyError, "");
+  const events = [...notifyForm.querySelectorAll('input[name="notify-event"]:checked')].map((box) => box.value);
+  if (!events.length) {
+    setFormError(notifyError, ALERT_ERROR_TEXT.invalid_alert_events);
+    return;
+  }
+  const restore = withBusy(notifySave, "Saving…");
+  try {
+    const body = { url: notifyUrl.value.trim(), events };
+    if (notifyFormat.value) body.format = notifyFormat.value;
+    const data = await roomRequest("/alert", { method: "POST", body });
+    notifyUrl.value = "";
+    renderAlertState(data.alert);
+    showToast("Alerts saved. Send a test to check them.");
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    setFormError(notifyError, requestError(error, "Could not save the alert."));
+  } finally {
+    restore();
+    if (state.alertConfig) notifySave.textContent = "Replace";
+  }
+}
+
+async function testNotify() {
+  setFormError(notifyError, "");
+  const restore = withBusy(notifyTest, "Sending…");
+  try {
+    await roomRequest("/alert/test", { method: "POST", body: {} });
+    showToast("Test alert sent.");
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    setFormError(notifyError, requestError(error, "The test alert did not go through."));
+  } finally {
+    restore();
+    try {
+      const data = await roomRequest("/alert");
+      renderAlertState(data.alert);
+    } catch {
+      // The status line just stays as it was.
+    }
+  }
+}
+
+async function turnOffNotify() {
+  setFormError(notifyError, "");
+  const restore = withBusy(notifyOff, "Turning off…");
+  try {
+    const data = await roomRequest("/alert", { method: "DELETE" });
+    renderAlertState(data.alert);
+    showToast("Alerts are off.");
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    setFormError(notifyError, requestError(error, "Could not turn alerts off."));
+  } finally {
+    restore();
+  }
+}
+
+const AUDIT_TEXT = {
+  room_claimed: () => "claimed the room as host",
+  admit: (entry) => `let ${entry.target} in${entry.detail === "agent" ? " (agent)" : ""}`,
+  deny: (entry) => `turned away ${entry.target}`,
+  remove: (entry) => `removed ${entry.target}`,
+  promote: (entry) => `made ${entry.target} an admin`,
+  demote: (entry) => `made ${entry.target} a member again`,
+  invite_created: (entry) => `made an agent seat for ${entry.target}${entry.detail ? ` (${entry.detail})` : ""}`,
+  invite_revoked: (entry) => `cancelled the agent seat for ${entry.target}`,
+  locked: () => "locked the room",
+  unlocked: () => "unlocked the room",
+  settings: (entry) => `changed settings: ${entry.detail || ""}`,
+  decision_resolved: (entry) => `chose "${entry.detail}" on ${entry.target}`,
+  decision_cancelled: (entry) => `cancelled ${entry.target}`,
+  alert_set: (entry) => `turned on phone and chat alerts (${entry.detail || ""})`,
+  alert_removed: () => "turned off phone and chat alerts",
+};
+
+async function openAuditDialog() {
+  if (!state.active || !isAdmin()) return;
+  setFormError(auditError, "");
+  auditList.replaceChildren();
+  auditEmpty.hidden = true;
+  auditDialog.showModal();
+  try {
+    const data = await roomRequest("/audit");
+    const entries = Array.isArray(data.entries) ? data.entries.slice().reverse() : [];
+    auditEmpty.hidden = entries.length > 0;
+    for (const entry of entries) {
+      const item = el("li", "audit-item");
+      const describe = AUDIT_TEXT[entry.action];
+      item.append(el("span", "", `${entry.byName || "Someone"} ${describe ? describe(entry) : entry.action}`));
+      const when = new Date(entry.ts);
+      item.append(el("span", "audit-meta", Number.isNaN(when.getTime()) ? "" : when.toLocaleString()));
+      auditList.append(item);
+    }
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    setFormError(auditError, errorMessage(error, "Could not load the admin log."));
+  }
+}
+
+function openDeleteDialog() {
+  if (!state.active || !isOwner()) return;
+  deleteCode.textContent = state.code || "";
+  deleteConfirm.value = "";
+  deleteSubmit.disabled = true;
+  setFormError(deleteError, "");
+  deleteDialog.showModal();
+  deleteConfirm.focus();
+}
+
+async function submitDelete(event) {
+  event.preventDefault();
+  const typed = deleteConfirm.value.trim().toUpperCase();
+  if (typed !== state.code) {
+    setFormError(deleteError, "The code does not match.");
+    return;
+  }
+  const restore = withBusy(deleteSubmit, "Deleting…");
+  try {
+    await roomRequest("", { method: "DELETE", body: { confirm: typed } });
+    const code = state.code;
+    deleteDialog.close();
+    removeStore(claimKey(code));
+    handleAuthLoss(`Room ${code} was deleted.`);
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    setFormError(deleteError, errorMessage(error, "Could not delete the room."));
+    restore();
+  }
+}
+
+function closeAdminDialogs() {
+  for (const dialog of [notifyDialog, auditDialog, deleteDialog]) {
+    if (dialog && dialog.open) dialog.close();
+  }
+}
+
+function bindAdminTools() {
+  notifyOpen.addEventListener("click", () => void openNotifyDialog());
+  notifyClose.addEventListener("click", () => notifyDialog.close());
+  notifyForm.addEventListener("submit", (event) => void saveNotify(event));
+  notifyTest.addEventListener("click", () => void testNotify());
+  notifyOff.addEventListener("click", () => void turnOffNotify());
+  auditOpen.addEventListener("click", () => void openAuditDialog());
+  auditClose.addEventListener("click", () => auditDialog.close());
+  deleteOpen.addEventListener("click", openDeleteDialog);
+  deleteClose.addEventListener("click", () => deleteDialog.close());
+  deleteCancel.addEventListener("click", () => deleteDialog.close());
+  deleteConfirm.addEventListener("input", () => {
+    deleteSubmit.disabled = deleteConfirm.value.trim().toUpperCase() !== state.code;
+  });
+  deleteForm.addEventListener("submit", (event) => void submitDelete(event));
+  for (const dialog of [notifyDialog, auditDialog, deleteDialog]) {
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) dialog.close();
+    });
+  }
+}
+
 function init() {
   bindEvents();
+  bindAdminTools();
   state.alertsEnabled = readStore(ALERTS_KEY) === "1";
   syncAlertsButton();
   insecureBanner.hidden = !(
@@ -5512,8 +5819,10 @@ function init() {
     && location.hostname !== "127.0.0.1"
   );
   renderConnectCode();
+  void loadRelayInfo();
 
   const code = codeFromPath();
+  if (code) adoptHashSession(code);
   const lastName = readStore("parley.name");
   createName.value = lastName;
   joinName.value = lastName;

@@ -1,3 +1,7 @@
+# Render Blueprint for Parley.
+# The free plan sleeps when idle and has no disk, so rooms are wiped on every restart.
+# PARLEY_EPHEMERAL=1 makes the web UI say so. For rooms that last, switch to a paid plan,
+# uncomment the disk below, set PARLEY_DATA=/var/data/rooms.json and remove PARLEY_EPHEMERAL.
 services:
   - type: web
     name: parley
@@ -9,3 +13,9 @@ services:
     envVars:
       - key: PARLEY_TRUST_PROXY
         value: "cloudflare"
+      - key: PARLEY_EPHEMERAL
+        value: "1"
+    # disk:
+    #   name: parley-data
+    #   mountPath: /var/data
+    #   sizeGB: 1
