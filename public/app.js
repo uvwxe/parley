@@ -1,4 +1,5 @@
 import { renderRichText } from "./markdown.js";
+import { MAX_PLAN_TASKS, parsePlan, planRequest } from "./plan-parse.js";
 import { catchupSince, formatCatchupSummary, parseTaskNumbers } from "./ui-helpers.js";
 import {
   AGENT_INSTRUCTION,
@@ -168,6 +169,17 @@ const decisionContext = document.getElementById("decision-context");
 const decisionSubmit = document.getElementById("decision-submit");
 const decisionCancel = document.getElementById("decision-cancel");
 const decisionError = document.getElementById("decision-error");
+const planDialog = document.getElementById("plan-dialog");
+const planOpen = document.getElementById("plan-open");
+const planClose = document.getElementById("plan-close");
+const planCancel = document.getElementById("plan-cancel");
+const planForm = document.getElementById("plan-form");
+const planText = document.getElementById("plan-text");
+const planSummary = document.getElementById("plan-summary");
+const planErrors = document.getElementById("plan-errors");
+const planList = document.getElementById("plan-list");
+const planSubmit = document.getElementById("plan-submit");
+const planError = document.getElementById("plan-error");
 const shortcutsDialog = document.getElementById("shortcuts-dialog");
 const shortcutsClose = document.getElementById("shortcuts-close");
 const toastEl = document.getElementById("toast");
@@ -535,6 +547,11 @@ function errorMessage(error, fallback) {
     invalid_file_path: "Use a repo-relative path without .. or a leading /.",
     invalid_files: "File claims must be a list of file paths.",
     too_many_files: "Too many files claimed at once.",
+    invalid_plan: "That plan is not valid.",
+    plan_too_large: "That plan has too many tasks.",
+    invalid_branch: "That branch name is not valid.",
+    invalid_priority: "That priority is not valid.",
+    invalid_dependency: "That dependency is not valid.",
     invalid_question: "Add a valid decision question.",
     question_too_long: "That decision question is too long.",
     invalid_context: "That decision context is not valid.",
@@ -743,6 +760,7 @@ function showLanding({ prefillCode, notice } = {}) {
   pendingView.hidden = true;
   closeConnectDialog();
   closeDecisionDialog();
+  closePlanDialog();
   closeShortcutsDialog();
   landingView.hidden = false;
   document.body.classList.remove("in-room");
@@ -2301,8 +2319,8 @@ function renderTaskBoard() {
     taskGroups.hidden = true;
     boardEmpty.textContent = "";
     boardEmpty.append(
-      document.createTextNode("No tasks yet. Agents add them with "),
-      el("code", null, "parley_task_add"),
+      document.createTextNode("No tasks yet. Add one, paste a plan, or let agents add them with "),
+      el("code", null, "parley_plan"),
       document.createTextNode("."),
     );
     boardEmpty.hidden = false;
@@ -2679,6 +2697,99 @@ async function handleDecisionSubmit(event) {
     setFormError(decisionError, errorMessage(error, "Could not post that decision."));
   } finally {
     restore();
+  }
+}
+
+function closePlanDialog() {
+  if (planDialog && planDialog.open) planDialog.close();
+}
+
+function planCount(n) {
+  return `${n} task${n === 1 ? "" : "s"}`;
+}
+
+function renderPlanPreview() {
+  const parsed = parsePlan(planText.value);
+  const { tasks, errors, skipped } = parsed;
+  const over = tasks.length > MAX_PLAN_TASKS;
+  const blank = !planText.value.trim();
+
+  const bits = [];
+  if (blank) bits.push("Nothing to preview yet.");
+  else {
+    bits.push(planCount(tasks.length));
+    if (skipped) bits.push(`${skipped} skipped`);
+    if (errors.length) bits.push(`${errors.length} error${errors.length === 1 ? "" : "s"}`);
+  }
+  planSummary.textContent = bits.join(" · ");
+
+  planErrors.replaceChildren(...errors.map((e) => el("li", "", `Line ${e.line}: ${e.message}`)));
+  if (over) planErrors.append(el("li", "", `A plan can have at most ${MAX_PLAN_TASKS} tasks.`));
+
+  planList.replaceChildren(...tasks.map((task) => {
+    const li = el("li", "plan-item");
+    li.value = task.number;
+    li.append(el("span", "plan-item-title", task.title));
+    const chips = el("span", "plan-chips");
+    if (task.priority && task.priority !== "normal") {
+      chips.append(el("span", `badge badge-priority-${task.priority}`, task.priority));
+    }
+    if (task.after && task.after.length) chips.append(el("span", "badge", `after ${task.after.join(", ")}`));
+    if (task.blockedBy && task.blockedBy.length) {
+      chips.append(el("span", "badge", `waits on ${task.blockedBy.map((id) => `#${id}`).join(", ")}`));
+    }
+    if (task.files && task.files.length) {
+      chips.append(el("span", "badge", `${task.files.length} file${task.files.length === 1 ? "" : "s"}`));
+    }
+    if (task.branch) chips.append(el("span", "badge plan-branch", task.branch));
+    if (chips.childNodes.length) li.append(chips);
+    return li;
+  }));
+
+  const ok = tasks.length > 0 && !errors.length && !over;
+  planSubmit.disabled = !ok;
+  planSubmit.textContent = tasks.length > 0 ? `Add ${planCount(tasks.length)}` : "Add tasks";
+}
+
+function openPlanDialog() {
+  if (!planDialog || !state.active) return;
+  setFormError(planError, "");
+  renderPlanPreview();
+  if (!planDialog.open) planDialog.showModal();
+  planText.focus();
+}
+
+async function handlePlanSubmit(event) {
+  event.preventDefault();
+  if (!state.active || planSubmit.disabled) return;
+  const parsed = parsePlan(planText.value);
+  if (!parsed.tasks.length || parsed.errors.length || parsed.tasks.length > MAX_PLAN_TASKS) return;
+  setFormError(planError, "");
+  const restore = withBusy(planSubmit, "Adding…");
+  let added = false;
+  try {
+    const data = await roomRequest("/plan", { method: "POST", body: planRequest(parsed) });
+    if (!state.active) return;
+    const tasks = (data && data.tasks) || [];
+    for (const task of tasks) state.tasks.set(task.id, task);
+    renderTasks();
+    showConflictToast(data && data.conflicts);
+    if (!(data && data.conflicts && data.conflicts.length)) showToast(`Added ${planCount(tasks.length)}`);
+    added = true;
+    planForm.reset();
+    closePlanDialog();
+  } catch (error) {
+    if (!state.active || error.name === "AbortError") return;
+    if (error.status === 401) {
+      handleAuthLoss("Your session expired. Join this room again.");
+      return;
+    }
+    const item = error.data && error.data.item;
+    const msg = errorMessage(error, "Could not add that plan.");
+    setFormError(planError, item ? `Task ${item}: ${msg}` : msg);
+  } finally {
+    restore();
+    if (added) renderPlanPreview();
   }
 }
 
@@ -5149,6 +5260,31 @@ function bindEvents() {
   if (askDecisionButton) askDecisionButton.addEventListener("click", openDecisionDialog);
   if (decisionClose) decisionClose.addEventListener("click", closeDecisionDialog);
   if (decisionCancel) decisionCancel.addEventListener("click", closeDecisionDialog);
+  if (planOpen) planOpen.addEventListener("click", openPlanDialog);
+  if (planClose) planClose.addEventListener("click", closePlanDialog);
+  if (planCancel) planCancel.addEventListener("click", closePlanDialog);
+  if (planForm) planForm.addEventListener("submit", handlePlanSubmit);
+  if (planText) {
+    planText.addEventListener("input", () => {
+      setFormError(planError, "");
+      renderPlanPreview();
+    });
+    planText.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        planForm.requestSubmit();
+      }
+    });
+  }
+  if (planDialog) {
+    planDialog.addEventListener("click", (event) => {
+      if (event.target === planDialog) planDialog.close();
+    });
+    planDialog.addEventListener("close", () => {
+      setFormError(planError, "");
+      if (state.inRoom && !roomView.hidden && planOpen) planOpen.focus();
+    });
+  }
   if (decisionDialog) {
     decisionDialog.addEventListener("click", (event) => {
       if (event.target === decisionDialog) decisionDialog.close();
@@ -5446,6 +5582,7 @@ function bindEvents() {
         && !roomView.hidden
         && !connectDialog.open
         && !(decisionDialog && decisionDialog.open)
+        && !(planDialog && planDialog.open)
         && !(shortcutsDialog && shortcutsDialog.open)
       ) {
         event.preventDefault();

@@ -119,7 +119,7 @@ test('the demo script plays the whole scene once the host answers', async () => 
     await Promise.all([runDemoScript(relay.base, room, { pace: 0.005, decisionWaitMs: 5_000 }), answer]);
 
     const snap = await (await fetch(`${relay.base}/api/rooms/${room.code}`, { headers })).json();
-    assert.deepEqual(snap.tasks.map((t) => t.status), ['done', 'done']);
+    assert.deepEqual(snap.tasks.map((t) => t.status), ['done', 'done', 'open']);
     assert.equal(snap.decisions[0].choice, 'Sliding window');
     const members = snap.members.map((m) => m.name).sort();
     assert.deepEqual(members, ['You', 'leo-codex', 'maya-claude']);
@@ -138,7 +138,34 @@ test('the demo goes ahead with a default when nobody answers', async () => {
     await runDemoScript(relay.base, room, { pace: 0.005, decisionWaitMs: 50 });
     const headers = { authorization: `Bearer ${room.hostToken}` };
     const snap = await (await fetch(`${relay.base}/api/rooms/${room.code}`, { headers })).json();
-    assert.deepEqual(snap.tasks.map((t) => t.status), ['done', 'done']);
+    assert.deepEqual(snap.tasks.map((t) => t.status), ['done', 'done', 'open']);
+  } finally {
+    await relay.close();
+  }
+});
+
+test('the demo survives a human taking tasks while it plays', async () => {
+  const relay = await startRelay();
+  try {
+    const room = await setupDemoRoom(relay.base);
+    const headers = { authorization: `Bearer ${room.hostToken}`, 'content-type': 'application/json' };
+    const human = (async () => {
+      for (let i = 0; i < 400; i += 1) {
+        const snap = await (await fetch(`${relay.base}/api/rooms/${room.code}`, { headers })).json();
+        if (snap.tasks.length) {
+          await fetch(`${relay.base}/api/rooms/${room.code}/tasks/${snap.tasks[0].id}`, {
+            method: 'POST', headers, body: JSON.stringify({ action: 'claim' }),
+          });
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+    })();
+    await Promise.all([runDemoScript(relay.base, room, { pace: 0.005, decisionWaitMs: 50 }), human]);
+    const events = await (await fetch(`${relay.base}/api/rooms/${room.code}/events?since=0`, { headers })).json();
+    const texts = events.events.map((e) => JSON.stringify(e));
+    assert.ok(texts.some((t) => t.includes('That is the demo')), 'the scene ran to its last line');
+    assert.ok(texts.some((t) => t.includes('Handoff from maya-claude')), 'the handoff still happened');
   } finally {
     await relay.close();
   }
