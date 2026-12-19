@@ -469,6 +469,26 @@ async function handleApi(req, res, store, url, parts, context) {
     return sendJson(res, 200, store.decide(code, token, rawId, await readJson(req)));
   }
 
+  if (sub === 'plan' && !rawId) {
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    const tasks = store.createPlan(code, token, await readJson(req));
+    const conflicts = tasks.flatMap((task) =>
+      store.taskFileConflicts(code, task).map((conflict) => ({ task: task.id, ...conflict })),
+    );
+    return sendJson(res, 201, { tasks: tasks.map((task) => store.taskView(code, task)), conflicts });
+  }
+
+  if (sub === 'handoff' && !rawId) {
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    return sendJson(res, 200, store.handoff(code, token, await readJson(req)));
+  }
+
+  // Before /tasks/:id, which would read "next" as a task id.
+  if (sub === 'tasks' && rawId === 'next') {
+    if (req.method !== 'POST') throw new ApiError(404, 'not_found');
+    return sendJson(res, 200, store.nextTask(code, token, await readJson(req)));
+  }
+
   if (sub === 'tasks' && !rawId) {
     if (req.method !== 'POST') throw new ApiError(404, 'not_found');
     const task = store.createTask(code, token, await readJson(req));

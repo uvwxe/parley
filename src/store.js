@@ -43,6 +43,8 @@ const SAVE_DELAY_MS = 250;
 const BACKUP_REFRESH_MS = 60 * 60 * 1000;
 const LAST_SEEN_SAVE_MS = 60_000;
 const MAX_BLOCKED_BY = 10;
+const MAX_PLAN_TASKS = 25;
+const PRIORITY_RANK = { urgent: 0, high: 1, normal: 2, low: 3 };
 
 function defaultStaleMs() {
   const minutes = Number(process.env.PARLEY_STALE_MINUTES);
@@ -558,6 +560,26 @@ function isSameBlockedBySet(current, incoming) {
     if (!nextSet.has(dep)) return false;
   }
   return true;
+}
+
+// Shared by single tasks and plans: the same fields, limits and error codes.
+function cleanTaskFields({ title, description = '', priority = 'normal', branch = '', files = [] } = {}) {
+  const taskTitle = typeof title === 'string' ? title.trim() : '';
+  if (!taskTitle) throw new ApiError(400, 'invalid_title');
+  if (taskTitle.length > LIMITS.title) throw new ApiError(400, 'title_too_long');
+  if (description === null || description === undefined) description = '';
+  if (typeof description !== 'string') throw new ApiError(400, 'invalid_description');
+  if (description.length > LIMITS.description) throw new ApiError(400, 'description_too_long');
+  const taskPriority =
+    priority === undefined || priority === null || priority === '' ? 'normal' : priority;
+  if (!PRIORITIES.has(taskPriority)) throw new ApiError(400, 'invalid_priority');
+  return {
+    title: taskTitle,
+    description,
+    priority: taskPriority,
+    branch: cleanBranch(branch),
+    files: cleanFilesList(files),
+  };
 }
 
 export class Store {
@@ -1949,24 +1971,16 @@ export class Store {
     return this.publicMember(room, member);
   }
 
-  createTask(code, token, { title, description = '', priority = 'normal', branch = '', files = [], blockedBy } = {}) {
+  createTask(code, token, { blockedBy, ...fields } = {}) {
     const { room, member } = this.auth(code, token);
     if (this.isFull()) throw new ApiError(503, 'capacity');
-    const taskTitle = typeof title === 'string' ? title.trim() : '';
-    if (!taskTitle) throw new ApiError(400, 'invalid_title');
-    if (taskTitle.length > LIMITS.title) throw new ApiError(400, 'title_too_long');
-    if (description === null || description === undefined) description = '';
-    if (typeof description !== 'string') {
-      throw new ApiError(400, 'invalid_description');
-    }
-    if (description.length > LIMITS.description) {
-      throw new ApiError(400, 'description_too_long');
-    }
-    const taskPriority =
-      priority === undefined || priority === null || priority === '' ? 'normal' : priority;
-    if (!PRIORITIES.has(taskPriority)) throw new ApiError(400, 'invalid_priority');
-    const taskBranch = cleanBranch(branch);
-    const taskFiles = cleanFilesList(files);
+    const {
+      title: taskTitle,
+      description,
+      priority: taskPriority,
+      branch: taskBranch,
+      files: taskFiles,
+    } = cleanTaskFields(fields);
 
     const retireIndex =
       room.tasks.length >= this.limits.maxTasks
@@ -2008,6 +2022,227 @@ export class Store {
     room.nextTaskId = id + 1;
     this.emit(room, 'task', member.id, { task: this.eventTask(room, task), action: 'created' });
     return task;
+  }
+
+  // A plan creates several tasks in one step: all of them or none. Each item may wait on earlier
+  // items of the same plan (`after`, 1-based positions) and on existing board tasks (`blockedBy`).
+  // Forward references are refused, so a plan can never contain a cycle.
+  createPlan(code, token, { tasks } = {}) {
+    const { room, member } = this.auth(code, token);
+    if (this.isFull()) throw new ApiError(503, 'capacity');
+    if (!Array.isArray(tasks) || !tasks.length) throw new ApiError(400, 'invalid_plan');
+    if (tasks.length > MAX_PLAN_TASKS) {
+      throw new ApiError(400, 'plan_too_large', { max: MAX_PLAN_TASKS });
+    }
+    const firstId = Math.max(
+      Number.isFinite(room.nextTaskId) ? room.nextTaskId : 1,
+      room.tasks.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0) + 1,
+    );
+    const cleaned = tasks.map((raw, index) => {
+      const item = index + 1;
+      try {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new ApiError(400, 'invalid_plan');
+        }
+        const fields = cleanTaskFields(raw);
+        const after = raw.after === undefined || raw.after === null ? [] : raw.after;
+        if (!Array.isArray(after)) throw new ApiError(400, 'invalid_dependency');
+        const seen = new Set();
+        for (const ref of after) {
+          if (!Number.isInteger(ref) || ref < 1 || ref >= item || seen.has(ref)) {
+            throw new ApiError(400, 'invalid_dependency');
+          }
+          seen.add(ref);
+        }
+        const existing = this.cleanBlockedBy(room, firstId + index, raw.blockedBy);
+        if (existing.length + seen.size > MAX_BLOCKED_BY) {
+          throw new ApiError(400, 'invalid_dependency');
+        }
+        return {
+          fields,
+          blockedBy: [...existing, ...[...seen].map((ref) => firstId + ref - 1)],
+        };
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 400) {
+          throw new ApiError(400, error.code, { ...error.extra, item });
+        }
+        throw error;
+      }
+    });
+
+    // Room for the plan: finished tasks retire oldest first, as they do for single tasks, except
+    // ones the plan itself waits on.
+    const referenced = new Set(cleaned.flatMap((entry) => entry.blockedBy));
+    const overflow = room.tasks.length + cleaned.length - this.limits.maxTasks;
+    const retire = new Set();
+    if (overflow > 0) {
+      for (const candidate of room.tasks) {
+        if (retire.size >= overflow) break;
+        if (candidate.status === 'done' && !referenced.has(candidate.id)) retire.add(candidate);
+      }
+      if (retire.size < overflow) throw new ApiError(409, 'too_many_tasks');
+    }
+
+    const timestamp = now();
+    const created = cleaned.map(({ fields, blockedBy }, index) => ({
+      id: firstId + index,
+      title: redact(fields.title),
+      description: redact(fields.description),
+      priority: fields.priority,
+      branch: fields.branch,
+      files: fields.files,
+      blockedBy,
+      status: 'open',
+      owner: null,
+      notes: [],
+      createdBy: member.id,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }));
+    const kept = room.tasks.filter((item) => !retire.has(item));
+    if (boardBytes([...kept, ...created], room.decisions) > this.limits.maxRoomTaskBytes) {
+      throw new ApiError(409, 'board_too_large');
+    }
+    room.tasks = kept;
+    room.tasks.push(...created);
+    room.nextTaskId = firstId + created.length;
+    for (const task of created) {
+      this.emit(room, 'task', member.id, { task: this.eventTask(room, task), action: 'created' });
+    }
+    return created;
+  }
+
+  // How many unfinished tasks wait on each task, directly or through other tasks.
+  unblockCounts(room) {
+    const waiting = new Map();
+    for (const task of room.tasks) {
+      if (task.status === 'done') continue;
+      for (const dep of Array.isArray(task.blockedBy) ? task.blockedBy : []) {
+        if (!waiting.has(dep)) waiting.set(dep, []);
+        waiting.get(dep).push(task.id);
+      }
+    }
+    const counts = new Map();
+    for (const task of room.tasks) {
+      const reached = new Set();
+      const stack = [...(waiting.get(task.id) ?? [])];
+      while (stack.length) {
+        const id = stack.pop();
+        if (reached.has(id)) continue;
+        reached.add(id);
+        stack.push(...(waiting.get(id) ?? []));
+      }
+      counts.set(task.id, reached.size);
+    }
+    return counts;
+  }
+
+  // The work queue: the best ready task for the caller, claimed in the same step so two agents
+  // asking at once never get the same task. Best means: higher priority, then no overlap with
+  // files other members are editing, then unblocks the most waiting work, then oldest.
+  nextTask(code, token, { claim = true } = {}) {
+    const { room, member } = this.auth(code, token);
+    if (typeof claim !== 'boolean') throw new ApiError(400, 'invalid_claim');
+    const unblocks = this.unblockCounts(room);
+    const ready = [];
+    const waiting = [];
+    for (const task of room.tasks) {
+      if (task.status !== 'open') continue;
+      const blockers = this.openBlockers(room, task);
+      if (blockers.length) {
+        waiting.push({ id: task.id, title: task.title, blockers });
+        continue;
+      }
+      ready.push({
+        task,
+        conflicts: this.taskFileConflicts(code, { ...task, owner: member.id }),
+        unblocks: unblocks.get(task.id) ?? 0,
+      });
+    }
+    ready.sort(
+      (a, b) =>
+        PRIORITY_RANK[a.task.priority] - PRIORITY_RANK[b.task.priority] ||
+        Number(a.conflicts.length > 0) - Number(b.conflicts.length > 0) ||
+        b.unblocks - a.unblocks ||
+        a.task.id - b.task.id,
+    );
+    const claimedByOthers = room.tasks.filter(
+      (task) => task.status === 'claimed' && task.owner !== member.id,
+    ).length;
+    // Read after any claim below, so the answer lists the task just claimed.
+    const base = () => ({
+      held: room.tasks
+        .filter((task) => task.owner === member.id && (task.status === 'claimed' || task.status === 'blocked'))
+        .map((task) => task.id),
+      waiting: waiting.slice(0, 10),
+      claimedByOthers,
+    });
+    if (!ready.length) {
+      return { ...base(), task: null, claimed: false, conflicts: [], unblocks: 0, alsoReady: 0 };
+    }
+    const pick = ready[0];
+    const task = claim
+      ? this.taskAction(code, token, pick.task.id, { action: 'claim' })
+      : pick.task;
+    return {
+      ...base(),
+      task: this.publicTask(room, task),
+      claimed: claim,
+      conflicts: pick.conflicts,
+      unblocks: pick.unblocks,
+      alsoReady: ready.length - 1,
+    };
+  }
+
+  // Ending a session (context full, shift over): give back every task and file this member holds
+  // in one step, leave the note on each released task and post one message saying what was
+  // handed back, so whoever picks the work up knows where it stands.
+  handoff(code, token, { note } = {}) {
+    const { room, member } = this.auth(code, token);
+    let noteText = '';
+    if (note !== undefined && note !== null) {
+      if (typeof note !== 'string') throw new ApiError(400, 'invalid_note');
+      if (note.length > LIMITS.note) throw new ApiError(400, 'note_too_long');
+      noteText = note.trim();
+    }
+    const held = room.tasks.filter(
+      (task) => task.owner === member.id && (task.status === 'claimed' || task.status === 'blocked'),
+    );
+    const files = Array.isArray(member.files) ? [...member.files] : [];
+    if (!held.length && !files.length && !noteText) throw new ApiError(400, 'nothing_to_hand_off');
+    const taskNote = noteText ? `Handoff from ${member.name}: ${noteText}`.slice(0, LIMITS.note) : '';
+    if (taskNote && held.length) {
+      if (this.isFull()) throw new ApiError(503, 'capacity');
+      // Check the whole handoff against the board cap first, so it never stops half way.
+      const entry = { by: member.id, at: now(), text: redact(taskNote) };
+      const projected = room.tasks.map((task) =>
+        held.includes(task) ? { ...task, notes: [...task.notes, entry] } : task,
+      );
+      if (boardBytes(projected, room.decisions) > this.limits.maxRoomTaskBytes) {
+        throw new ApiError(409, 'board_too_large');
+      }
+    }
+
+    const released = [];
+    for (const task of held) {
+      this.taskAction(code, token, task.id, { action: 'release', note: taskNote || undefined });
+      released.push({ id: task.id, title: task.title });
+    }
+    const leftover = Array.isArray(member.files) ? [...member.files] : [];
+    if (leftover.length) this.setFiles(code, token, { action: 'clear' });
+    this.setStatus(code, token, { status: 'Handed off' });
+
+    const listed = released.slice(0, 20).map((task) => `#${task.id} ${task.title}`);
+    const more = released.length > listed.length ? `, and ${released.length - listed.length} more` : '';
+    const lines = [
+      released.length
+        ? `Handing off. Released ${listed.join('; ')}${more}.`
+        : 'Handing off. I held no tasks.',
+    ];
+    if (files.length) lines.push(`Freed ${files.length} file claim${files.length === 1 ? '' : 's'}.`);
+    if (noteText) lines.push('', noteText);
+    const message = this.postMessage(code, token, { text: lines.join('\n').slice(0, LIMITS.text) });
+    return { released: released.map((task) => task.id), files, message };
   }
 
   // Admitted members other than the task's owner whose claims collide with the task's files.

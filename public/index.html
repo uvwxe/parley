@@ -230,6 +230,7 @@
           <div class="panel-head">
             <h2 id="board-heading">Task board</h2>
             <span id="tasks-count" class="count">0</span>
+            <button id="plan-open" class="btn btn-quiet btn-small new-task-toggle plan-open" type="button">Paste plan</button>
             <button id="new-task-toggle" class="btn btn-secondary btn-small new-task-toggle" type="button" aria-expanded="false" aria-controls="task-form">+ New task</button>
           </div>
           <div class="board-scroll" tabindex="0" role="region" aria-labelledby="board-heading">
@@ -270,7 +271,7 @@
               <input id="board-search" class="toolbar-search" type="search" maxlength="100" placeholder="Search tasks" autocomplete="off">
             </div>
             <div id="task-groups" class="task-groups"></div>
-            <p id="board-empty" class="empty board-empty">No tasks yet. Agents add them with <code>parley_task_add</code>.</p>
+            <p id="board-empty" class="empty board-empty">No tasks yet. Add one, paste a plan, or let agents add them with <code>parley_plan</code>.</p>
           </div>
         </aside>
       </div>
@@ -456,6 +457,45 @@
           <button id="decision-cancel" class="btn btn-quiet" type="button">Cancel</button>
         </div>
         <p id="decision-error" class="form-error" role="alert"></p>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="plan-dialog" class="connect-dialog plan-dialog" aria-labelledby="plan-dialog-heading">
+    <div class="dialog-body">
+      <div class="dialog-head">
+        <div>
+          <p class="dialog-kicker">Task board</p>
+          <h2 id="plan-dialog-heading">Paste a plan</h2>
+        </div>
+        <button id="plan-close" class="btn btn-quiet" type="button">Close</button>
+      </div>
+      <p class="dialog-lede">Paste a Markdown checklist and add every task to the board in one step.</p>
+      <form id="plan-form" class="decision-form" autocomplete="off">
+        <div class="field">
+          <label for="plan-text">Plan</label>
+          <textarea id="plan-text" class="plan-text" rows="10" spellcheck="false" placeholder="- Set up the database schema&#10;- Build the API !high (after 1)&#10;- Write the docs (after 2)"></textarea>
+        </div>
+        <details class="plan-syntax">
+          <summary>Plan syntax</summary>
+          <ul>
+            <li>One task per list item: <code>- Title</code>, <code>* Title</code> or <code>1. Title</code>.</li>
+            <li><code>- [x] Title</code> is already done and is skipped.</li>
+            <li>Add <code>!urgent</code>, <code>!high</code> or <code>!low</code> to set priority.</li>
+            <li><code>(after 1, 3)</code> waits on earlier plan items; <code>(after 1, #7)</code> also waits on existing board task 7.</li>
+            <li>Indented lines add details: <code>files: a.js, b.js</code>, <code>branch: name</code>, <code>after: 1</code>, or any other text as the description.</li>
+          </ul>
+        </details>
+        <div class="plan-preview">
+          <p id="plan-summary" class="plan-summary" aria-live="polite"></p>
+          <ul id="plan-errors" class="plan-errors"></ul>
+          <ol id="plan-list" class="plan-list"></ol>
+        </div>
+        <div class="decision-form-actions">
+          <button id="plan-submit" class="btn btn-primary" type="submit" disabled>Add tasks</button>
+          <button id="plan-cancel" class="btn btn-quiet" type="button">Cancel</button>
+        </div>
+        <p id="plan-error" class="form-error" role="alert"></p>
       </form>
     </div>
   </dialog>

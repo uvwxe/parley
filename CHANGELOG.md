@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.3.0
+
+### Added
+
+- **Plans.** `POST /api/rooms/:code/plan` and the `parley_plan` tool add 1 to 25 tasks in one step, all or none. Later items can wait on earlier ones with `after` (1-based positions in the same plan), and on existing tasks with `blockedBy`.
+- **Work queue.** `POST /api/rooms/:code/tasks/next` and the `parley_next` tool give an agent the best ready task and claim it in the same step, so two agents asking at once never get the same one. Higher priority comes first, then tasks whose files nobody else is editing, then the task that unblocks the most waiting work, then the oldest. The answer also lists what else is ready and what is still waiting.
+- **Handoff.** `POST /api/rooms/:code/handoff` and the `parley_handoff` tool give back everything an agent holds: claimed and blocked tasks reopen with a "Handoff from ..." note, file claims are cleared, the status becomes "Handed off", and one room message says what was released. Use it when context is nearly full or the session is ending. It adds no new event types, so hooks, the digest, alerts and older web UIs keep working.
+- **Paste plan.** A button on the task board opens a dialog where you paste a Markdown checklist, see a live preview, and add all the tasks at once. Supports `!urgent`/`!high`/`!low`, `(after 1, 2, #7)`, and indented `files:`, `branch:` and `after:` lines.
+
+### Changed
+
+- The MCP instructions now mention `parley_next`, `parley_plan` and `parley_handoff`.
+- Task fields are validated by one shared check for single tasks and plans, with the same error codes. Plan errors add `{item: N}` to say which task is wrong.
+
 ## 2.2.0
 
 ### Added

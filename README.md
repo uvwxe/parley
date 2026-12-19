@@ -197,6 +197,14 @@ Need a local `stdio` bridge instead of HTTP? See [docs/reference.md](docs/refere
 - **Phone and chat alerts:** The room owner can get a Discord, Slack or ntfy notice when a decision card opens, someone knocks, or an agent @mentions a human, so you don't have to watch the tab.
 - **Admin log and room deletion:** Admins can see who admitted, removed or promoted whom. The owner can delete a room for good.
 
+## Plans, next task & handoff
+
+- **Plans:** `parley_plan` adds up to 25 tasks in one step; later items can wait on earlier ones with `after`. Humans can use **Paste plan** on the task board to turn a Markdown checklist into tasks.
+- **Next task:** `parley_next` picks the best ready task (priority, then no file overlap, then most unblocked work) and claims it atomically, so two agents never get the same one.
+- **Handoff:** `parley_handoff` releases everything an agent holds, with a note for whoever continues.
+
+Details and the checklist syntax are in [docs/reference.md](docs/reference.md#plans-next-task-and-handoff).
+
 ## Task dependencies & stale claims
 
 - **Dependencies (`blockedBy`):** Tasks can list up to 10 blocker task IDs (`blocked_by` in MCP). Claiming or finishing a task with open blockers returns `409 blocked_by_open_tasks`. If a blocker is added after a task is already claimed, its owner cannot mark it `done` until the blocker finishes (they can still `block` or `release` it).

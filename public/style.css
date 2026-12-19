@@ -915,6 +915,10 @@ a.repo-link:hover {
   margin-left: auto;
 }
 
+.plan-open + .new-task-toggle {
+  margin-left: 0;
+}
+
 .panel-scroll,
 .board-scroll {
   flex: 1;
@@ -2399,6 +2403,90 @@ dialog {
 .decision-form-actions {
   display: flex;
   gap: var(--s-2);
+}
+
+.btn-primary:disabled {
+  background: var(--raised-hover);
+  color: var(--muted);
+  opacity: 1;
+}
+
+.plan-dialog {
+  width: min(560px, calc(100vw - 32px));
+}
+
+.plan-text {
+  font-family: var(--mono);
+  font-size: var(--fs-13);
+  resize: vertical;
+}
+
+.plan-syntax {
+  color: var(--muted);
+  font-size: var(--fs-13);
+}
+
+.plan-syntax summary {
+  cursor: pointer;
+}
+
+.plan-syntax ul {
+  margin: var(--s-2) 0 0;
+  padding-left: var(--s-4);
+  display: grid;
+  gap: var(--s-1);
+}
+
+.plan-summary {
+  margin: 0 0 var(--s-2);
+  color: var(--muted);
+  font-size: var(--fs-13);
+}
+
+.plan-errors {
+  margin: 0 0 var(--s-2);
+  padding: 0;
+  list-style: none;
+  color: var(--red);
+  font-size: var(--fs-13);
+}
+
+.plan-errors:empty {
+  display: none;
+}
+
+.plan-list {
+  margin: 0;
+  padding-left: var(--s-5);
+  list-style: decimal;
+  max-height: 220px;
+  overflow-y: auto;
+  font-size: var(--fs-13);
+}
+
+.plan-list:empty {
+  display: none;
+}
+
+.plan-item {
+  padding-left: var(--s-1);
+  margin-bottom: var(--s-2);
+}
+
+.plan-item-title {
+  overflow-wrap: anywhere;
+}
+
+.plan-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1);
+  margin-top: var(--s-1);
+}
+
+.plan-branch {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
 }
 
 .shortcuts-dialog {

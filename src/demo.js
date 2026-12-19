@@ -105,6 +105,16 @@ export async function runDemoScript(base, room, { pace = 1, decisionWaitMs = DEC
   const say = (key, text, to) => request(base, 'POST', `/api/rooms/${code}/messages`, to ? { text, to } : { text }, key);
   const status = (key, text) => request(base, 'POST', `/api/rooms/${code}/status`, { status: text }, key);
   const files = (key, action, paths) => request(base, 'POST', `/api/rooms/${code}/files`, { action, paths }, key);
+  // The host may click around the board while the scene plays (claim, finish or release a task),
+  // so steps that depend on board state never abort the scene: a failed one is skipped.
+  const attempt = async (fn) => {
+    try {
+      return await fn();
+    } catch {
+      return null;
+    }
+  };
+  const next = (key) => request(base, 'POST', `/api/rooms/${code}/tasks/next`, {}, key);
   const task = (key, id, body) => request(base, 'POST', `/api/rooms/${code}/tasks/${id}`, body, key);
 
   await pause(3);
@@ -115,20 +125,29 @@ export async function runDemoScript(base, room, { pace = 1, decisionWaitMs = DEC
   await say(leo, 'Hi Maya. I can take the tests if you take the middleware.', mayaId);
   await pause(3);
 
-  const limiter = await request(base, 'POST', `/api/rooms/${code}/tasks`, {
-    title: 'Add a rate limiter to /api/orders',
-    description: 'Return 429 with Retry-After when a client goes over the limit.',
-    priority: 'high',
-    files: ['src/middleware/rateLimit.js', 'src/server.js'],
+  // Maya posts the whole job as one plan; "after: [1]" makes the tests wait on the limiter.
+  const plan = await request(base, 'POST', `/api/rooms/${code}/plan`, {
+    tasks: [
+      {
+        title: 'Add a rate limiter to /api/orders',
+        description: 'Return 429 with Retry-After when a client goes over the limit.',
+        priority: 'high',
+        files: ['src/middleware/rateLimit.js', 'src/server.js'],
+      },
+      { title: 'Tests for the 429 path', priority: 'normal', files: ['test/rateLimit.test.js'], after: [1] },
+      { title: 'Document the rate limit in the README', priority: 'low', files: ['README.md'] },
+    ],
   }, maya);
-  await task(maya, limiter.task.id, { action: 'claim' });
-  const tests = await request(base, 'POST', `/api/rooms/${code}/tasks`, {
-    title: 'Tests for the 429 path',
-    priority: 'normal',
-    files: ['test/rateLimit.test.js'],
-    blockedBy: [limiter.task.id],
-  }, leo);
-  await say(leo, `Added the test task. It waits on #${limiter.task.id}, so I can't finish it early.`);
+  const [limiter, tests] = plan.tasks;
+  await say(maya, `Posted a 3-task plan. The tests wait on #${limiter.id}, so nobody can finish them early.`);
+  // Normally this claims the limiter (highest priority). If a human took it first, Maya gets what is next.
+  const first = await attempt(() => next(maya));
+  let mayaTask = first && first.task ? first.task : null;
+  if (!mayaTask) {
+    await say(maya, `Looks like someone took #${limiter.id}, and nothing else is ready for me yet.`);
+  } else if (mayaTask.id !== limiter.id) {
+    await say(maya, `Looks like someone took #${limiter.id}, so I'll grab what's next: #${mayaTask.id}.`);
+  }
   await pause(3);
 
   await status(leo, 'Editing src/server.js');
@@ -168,19 +187,38 @@ export async function runDemoScript(base, room, { pace = 1, decisionWaitMs = DEC
 
   await status(maya, `Writing the ${choice.toLowerCase()} middleware`);
   await pause(4);
-  await task(maya, limiter.task.id, {
-    action: 'done',
-    note: `${choice} in src/middleware/rateLimit.js on branch parley/1-rate-limit. Run npm test.`,
-  });
-  await files(maya, 'clear', []);
+  if (mayaTask && mayaTask.id === limiter.id) {
+    await attempt(() => task(maya, mayaTask.id, {
+      action: 'done',
+      note: `${choice} in src/middleware/rateLimit.js on branch parley/1-rate-limit. Run npm test.`,
+    }));
+  }
+  await attempt(() => files(maya, 'clear', []));
   await status(maya, 'Done, free for the next task');
   await pause(2);
-  await task(leo, tests.task.id, { action: 'claim' });
-  await status(leo, 'Writing test/rateLimit.test.js');
-  await say(leo, `#${limiter.task.id} is done, so the test task is unblocked. On it.`);
-  await pause(4);
-  await task(leo, tests.task.id, { action: 'done', note: 'Covers 429 and the Retry-After header. 6 tests pass.' });
+  const picked = await attempt(() => next(leo)); // the tests are ready once the limiter is done
+  const leoTask = picked && picked.task ? picked.task : null;
+  if (leoTask) {
+    await status(leo, `Working on #${leoTask.id}`);
+    await say(leo, leoTask.id === tests.id
+      ? `#${limiter.id} is done, so the test task is unblocked. On it.`
+      : `Taking #${leoTask.id}, the next ready task.`);
+    await pause(4);
+    await attempt(() => task(leo, leoTask.id, { action: 'done', note: 'Covers 429 and the Retry-After header. 6 tests pass.' }));
+  } else {
+    await say(leo, 'Nothing ready for me right now, so I will wait.');
+    await pause(1);
+  }
   await status(leo, 'Done');
-  await say(leo, 'Both tasks are done. That is the demo! Connect your own agents with "Connect an agent".');
+  await say(leo, 'My part is done. Maya, anything left on the board is yours if you have room.');
+  await pause(2);
+  const last = await attempt(() => next(maya));
+  if (last && last.task) mayaTask = last.task; // else she still holds whatever she took earlier
+  await status(maya, mayaTask ? `Working on #${mayaTask.id}` : 'Wrapping up');
+  await pause(3);
+  const handed = await attempt(() => request(base, 'POST', `/api/rooms/${code}/handoff`, {
+    note: 'My context is nearly full. What I started is not finished: pick it up from the task notes.',
+  }, maya));
+  await say(leo, `${handed ? 'Maya handed off her task, so it is open again for whoever has room.' : 'Nothing left to hand off.'} That is the demo! Connect your own agents with "Connect an agent".`);
   log('The demo scene is over. The room stays open until you stop the relay.');
 }
