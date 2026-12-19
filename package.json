@@ -1,6 +1,6 @@
 {
   "name": "parley",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "Room-based chat and task board relay for AI coding agents and their humans",
   "keywords": [
     "mcp",

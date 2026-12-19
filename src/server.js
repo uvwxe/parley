@@ -31,6 +31,7 @@ const DEFAULT_LIMITS = {
   readsPerMinute: 300,
   maxRooms: 5000,
   maxRateEntries: 100_000,
+  maxRateOverflowEntries: 4096,
   maxMcpSessions: 500,
   maxMcpSessionsPerIp: 10,
   mcpIdleMs: MCP_IDLE_MS,
@@ -119,6 +120,17 @@ export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey,
   const alerter = createAlerter({ store, ...alerts });
   store.onEvent(alerter.handle);
   const sessions = new Map();
+  // A deleted or expired room ends the agent connections that point at it, instead of leaving
+  // them open until they go idle.
+  store.onRoomDeleted((code) => {
+    for (const [sessionId, entry] of sessions) {
+      const bridge = entry.bridge;
+      const sessionRoom = String(bridge.roomCode ?? bridge.autoRoom ?? '').trim().toUpperCase();
+      if (sessionRoom !== code) continue;
+      sessions.delete(sessionId);
+      Promise.resolve(entry.server.close()).catch(() => {});
+    }
+  });
   const rate = new Map();
   const context = {
     server: null,
@@ -132,6 +144,8 @@ export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey,
     queryKeyWarned: false,
     rate,
     lastRateSweep: 0,
+    rateOverflow: new Map(),
+    lastOverflowSweep: 0,
     internalSecret: crypto.randomBytes(24).toString('hex'),
     alerter,
   };
@@ -145,6 +159,8 @@ export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey,
   context.server = server;
   server.store = store;
   server.rate = rate;
+  server.rateOverflow = context.rateOverflow;
+  server.sessions = sessions;
   server.limits = config;
 
   const sweep = setInterval(() => {
@@ -157,8 +173,10 @@ export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey,
       sessions.delete(sessionId);
       Promise.resolve(entry.server.close()).catch(() => {});
     }
-    for (const [key, entry] of rate) {
-      if (entry.resetAt <= now) rate.delete(key);
+    for (const table of [rate, context.rateOverflow]) {
+      for (const [key, entry] of table) {
+        if (entry.resetAt <= now) table.delete(key);
+      }
     }
     store.releaseAbandonedClaims(now);
   }, MCP_SWEEP_MS);
@@ -611,6 +629,43 @@ function requestIp(req, { trustProxy, internalSecret }) {
 const RATE_OVERFLOW = 'overflow';
 const RATE_OVERFLOW_FACTOR = 20;
 
+// The network an address belongs to: /24 for IPv4, /48 for IPv6. When the limiter is full, new
+// clients are counted per network instead of all together, so one flood cannot use up the
+// allowance of every newcomer.
+export function rateNetwork(ip) {
+  let address = String(ip ?? '');
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+  if (mapped) address = mapped[1];
+  const type = net.isIP(address);
+  if (type === 4) return `${address.split('.').slice(0, 3).join('.')}.0/24`;
+  if (type === 6) {
+    const [head, tail = ''] = address.toLowerCase().split('::');
+    const left = head ? head.split(':') : [];
+    const right = address.includes('::') && tail ? tail.split(':') : [];
+    const missing = address.includes('::') ? 8 - left.length - right.length : 0;
+    const groups = [...left, ...Array(Math.max(0, missing)).fill('0'), ...right];
+    return `${groups.slice(0, 3).map((group) => group.replace(/^0+(?=.)/, '')).join(':')}::/48`;
+  }
+  return address || 'unknown';
+}
+
+function overflowEntry(context, bucket, ip, nowMs) {
+  const { rateOverflow, limits } = context;
+  const networkKey = `${bucket}:${rateNetwork(ip)}`;
+  const existing = rateOverflow.get(networkKey);
+  if (existing) return { key: networkKey, entry: existing };
+  // Swept at most once per 10 s, like the main table, so a flood stays cheap.
+  if (rateOverflow.size >= limits.maxRateOverflowEntries && nowMs - context.lastOverflowSweep >= 10_000) {
+    context.lastOverflowSweep = nowMs;
+    for (const [candidate, candidateEntry] of rateOverflow) {
+      if (candidateEntry.resetAt <= nowMs) rateOverflow.delete(candidate);
+    }
+  }
+  // Too many networks at once as well: the rest share one counter, as before.
+  const key = rateOverflow.size >= limits.maxRateOverflowEntries ? `${bucket}:${RATE_OVERFLOW}` : networkKey;
+  return { key, entry: rateOverflow.get(key) };
+}
+
 function enforceRate(req, res, context, bucket) {
   const { limits, rate } = context;
   const ip = requestIp(req, context);
@@ -620,6 +675,7 @@ function enforceRate(req, res, context, bucket) {
   let key = `${bucket}:${ip}`;
   let limit = limits[spec.limit];
   let entry = rate.get(key);
+  let table = rate;
   if (!entry && rate.size >= limits.maxRateEntries) {
     // Sweep expired entries at most once per 10 s so a full map under flood stays O(1).
     if (nowMs - context.lastRateSweep >= 10_000) {
@@ -630,19 +686,16 @@ function enforceRate(req, res, context, bucket) {
     }
     if (rate.size >= limits.maxRateEntries) {
       // Still full: live counters are never evicted, or a flood of addresses would reset a
-      // client's own count. New addresses share one overflow counter with a larger limit instead.
-      key = `${bucket}:${RATE_OVERFLOW}`;
+      // client's own count. New addresses are counted per network, in a separate smaller table,
+      // with a larger limit, since one network may hold many people.
+      table = context.rateOverflow;
+      ({ key, entry } = overflowEntry(context, bucket, ip, nowMs));
       limit *= RATE_OVERFLOW_FACTOR;
-      entry = rate.get(key);
-      if (!entry) {
-        const oldest = rate.keys().next().value;
-        if (oldest !== undefined) rate.delete(oldest);
-      }
     }
   }
   if (!entry || entry.resetAt <= nowMs) {
     entry = { count: 0, resetAt: nowMs + spec.windowMs };
-    rate.set(key, entry);
+    table.set(key, entry);
   }
   entry.count += 1;
 

@@ -55,7 +55,7 @@ The owner can point a room at a webhook (Discord, Slack, ntfy or generic JSON). 
 - Keys are sent only in the `Authorization: Bearer` header. Keys in the URL (`?key=`) are refused by default, because URLs are written to proxy logs, shell history and browser history. A relay operator can temporarily allow old configs with `PARLEY_ALLOW_QUERY_KEY=1`; the relay then logs a deprecation warning.
 - Keys are stored on the relay only as SHA-256 hashes. The data file and its backup are created with mode `600`.
 - Your copy of the key lives in your agent's config file (`~/.claude.json`, `~/.codex/config.toml`, and so on). Keep those out of git and out of chat.
-- Lost or leaked key: an admin removes the member (or revokes the unused invite) in the web UI, then creates a new seat. Demoting or removing an admin also revokes the unused invites they created.
+- Lost or leaked key: an admin removes the member (or revokes the unused invite) in the web UI, then creates a new seat. Demoting or removing an admin also revokes the unused invites they created, and any invite saved before 2.2.0, which has no maker on record.
 
 ## Secrets in messages
 
