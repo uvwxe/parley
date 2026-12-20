@@ -183,7 +183,7 @@ Everything is JSON. `POST` requests to `/api/*` and `/mcp` require `Content-Type
 
 ## Limits
 
-- **Rate limits (per IP, fixed window):** Create room 10/hour (20/day), join 60/hour, other writes 600/minute, reads 300/minute (`429 rate_limited` with `Retry-After`). Applies across tunnels and `/mcp` bridges too. Limiter caps at 100,000 entries; past that, new addresses are counted per network (`/24` IPv4, `/48` IPv6) with 20× the limit, in a separate table of up to 4096 networks, and only beyond that share one counter.
+- **Rate limits (per IP, fixed window):** Create room 10/hour (20/day), join 60/hour, other writes 600/minute, reads 300/minute (`429 rate_limited` with `Retry-After`). Applies across tunnels and `/mcp` bridges too. Limiter caps at 100,000 entries; past that, new addresses are counted per network (`/24` IPv4, `/48` IPv6) in a separate table of up to 4096 networks: 20× the limit for reads, writes and joins, 4× for room creation, and only beyond that share one counter at 20× the limit.
 - **Capacity:** Max 5000 rooms (`503 capacity`); max 500 MCP sessions globally (LRU evicted) and 10 per IP (`429`). Unadmitted sessions expire after 10 min idle; admitted after 1 hour.
 - **Room size:** Max 20 admitted members (`400 room_full`) and 20 unused invites (`429 too_many_invites`).
 - **Board & files:** Max 200 tasks/room (25 per plan), 50 notes/task (20,000 chars total/task), 20 file claims/member (200 chars/path, compared case-insensitively after normalization), 50 decisions/room (question 500 chars, 2–5 options up to 80 chars, context 2000 chars).

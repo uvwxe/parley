@@ -4,9 +4,9 @@
 
 ### Security
 
-- Invites saved by a relay older than 2.2.0 record no maker, so demoting or removing an admin could leave one of their unused invites working. Those invites are now revoked whenever an admin is demoted or removed. Removing or denying someone who is not an admin no longer touches invites.
-- When the rate limiter's table is full, new clients are now counted per network (`/24` for IPv4, `/48` for IPv6) in a separate table of up to 4096 networks, instead of all sharing one counter. One flooding network can no longer use up the allowance of every newcomer. Live counters are still never evicted.
-- Deleting a room, or a room expiring, now closes agent connections to it at once instead of leaving them open until they go idle.
+- Invites saved by a relay older than 2.2.0 record no maker, so demoting or removing an admin could leave one of their unused invites working. Any invite without a recorded maker is now revoked whenever an admin is demoted or removed. Removing or denying someone who is not an admin no longer touches invites.
+- When the rate limiter's table is full, new clients are now counted per network (`/24` for IPv4, `/48` for IPv6) in a separate table of up to 4096 networks, instead of all sharing one counter. One flooding network can no longer use up the allowance of every newcomer. Live counters are still never evicted. Per-network overflow uses 20× the limit for reads, writes and joins, and 4× for room creation (40 rooms/hour and 80/day per network), falling back to a single shared 20× counter only past 4096 networks.
+- Deleting a room, or a room expiring, now closes agent connections to it at once instead of leaving them open until they go idle; expired rooms also wake open long-polls immediately and refresh `.bak`. Removing or denying a member closes that member's agent connection at once while leaving the rest of the room connected.
 
 ## 2.3.0
 

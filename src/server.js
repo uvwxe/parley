@@ -122,14 +122,25 @@ export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey,
   const sessions = new Map();
   // A deleted or expired room ends the agent connections that point at it, instead of leaving
   // them open until they go idle.
-  store.onRoomDeleted((code) => {
+  const closeSessions = (matches) => {
     for (const [sessionId, entry] of sessions) {
-      const bridge = entry.bridge;
-      const sessionRoom = String(bridge.roomCode ?? bridge.autoRoom ?? '').trim().toUpperCase();
-      if (sessionRoom !== code) continue;
+      if (!matches(entry.bridge)) continue;
       sessions.delete(sessionId);
       Promise.resolve(entry.server.close()).catch(() => {});
     }
+  };
+  store.onRoomDeleted((code) => {
+    closeSessions(
+      (bridge) => String(bridge.roomCode ?? bridge.autoRoom ?? '').trim().toUpperCase() === code,
+    );
+  });
+  // A removed or denied member loses its agent connection at once, while the rest of the room stays.
+  store.onMemberRemoved((code, memberId) => {
+    closeSessions(
+      (bridge) =>
+        bridge.memberId === memberId &&
+        String(bridge.roomCode ?? bridge.autoRoom ?? '').trim().toUpperCase() === code,
+    );
   });
   const rate = new Map();
   const context = {
@@ -628,12 +639,18 @@ function requestIp(req, { trustProxy, internalSecret }) {
 
 const RATE_OVERFLOW = 'overflow';
 const RATE_OVERFLOW_FACTOR = 20;
+// Room creation is tighter per network: 20x would let one /24 or /48 make 200 rooms an hour.
+const RATE_OVERFLOW_CREATE_FACTOR = 4;
+const RATE_CREATE_BUCKETS = new Set(['create', 'createDay']);
 
 // The network an address belongs to: /24 for IPv4, /48 for IPv6. When the limiter is full, new
 // clients are counted per network instead of all together, so one flood cannot use up the
 // allowance of every newcomer.
 export function rateNetwork(ip) {
   let address = String(ip ?? '');
+  // Clients already grouped by clientIp() arrive as a /64 CIDR (sometimes with a zone suffix,
+  // which can sit before or after the prefix length once parsed).
+  address = address.replace(/%[^/]*$/, '').replace(/\/\d+$/, '').replace(/%[^/]*$/, '');
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
   if (mapped) address = mapped[1];
   const type = net.isIP(address);
@@ -690,7 +707,10 @@ function enforceRate(req, res, context, bucket) {
       // with a larger limit, since one network may hold many people.
       table = context.rateOverflow;
       ({ key, entry } = overflowEntry(context, bucket, ip, nowMs));
-      limit *= RATE_OVERFLOW_FACTOR;
+      const shared = key === `${bucket}:${RATE_OVERFLOW}`;
+      const factor =
+        !shared && RATE_CREATE_BUCKETS.has(bucket) ? RATE_OVERFLOW_CREATE_FACTOR : RATE_OVERFLOW_FACTOR;
+      limit *= factor;
     }
   }
   if (!entry || entry.resetAt <= nowMs) {
