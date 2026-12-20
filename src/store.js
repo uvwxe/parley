@@ -616,6 +616,8 @@ export class Store {
     this.trimActive = false;
     // Called with (room, event) after every event; alerts hook in here.
     this.listeners = new Set();
+    this.deleteListeners = new Set();
+    this.memberRemovedListeners = new Set();
     this.load();
   }
 
@@ -889,10 +891,15 @@ export class Store {
       const activity = Date.parse(room.lastActivity ?? room.createdAt);
       if (!Number.isFinite(activity) || activity >= cutoff) continue;
       this.rooms.delete(code);
-      this.waiters.delete(code);
+      this.cancelWaiters(code);
+      this.roomDeleted(code);
       removed += 1;
     }
-    if (removed) this.save();
+    if (removed) {
+      // The .bak must not bring expired rooms back after a restart.
+      this.backupDue = true;
+      this.save();
+    }
     return removed;
   }
 
@@ -1135,6 +1142,7 @@ export class Store {
       // A key holder outranks a stranger's knock that squatted on the same name.
       if (!(admitted && existing.state === 'pending')) throw new ApiError(409, 'name_taken');
       room.members.splice(room.members.indexOf(existing), 1);
+      this.memberRemoved(room.code, existing.id);
       this.emit(room, 'leave', null, {
         member: this.publicMember(room, existing),
         by: null,
@@ -1763,6 +1771,46 @@ export class Store {
     return () => this.listeners.delete(listener);
   }
 
+  // Called with the room code whenever a room is gone for good (owner deleted it, or it expired),
+  // so the server can drop agent connections that still point at it.
+  onRoomDeleted(listener) {
+    this.deleteListeners.add(listener);
+    return () => this.deleteListeners.delete(listener);
+  }
+
+  roomDeleted(code) {
+    for (const listener of this.deleteListeners) {
+      try {
+        listener(code);
+      } catch {
+        // A broken listener must not stop the delete.
+      }
+    }
+  }
+
+  // Called with (room code, member id) when decide() removes or denies a member, so the server can
+  // close that member's agent connection while leaving the rest of the room connected.
+  onMemberRemoved(listener) {
+    this.memberRemovedListeners.add(listener);
+    return () => this.memberRemovedListeners.delete(listener);
+  }
+
+  memberRemoved(code, memberId) {
+    for (const listener of this.memberRemovedListeners) {
+      try {
+        listener(code, memberId);
+      } catch {
+        // A broken listener must not stop the removal.
+      }
+    }
+  }
+
+  cancelWaiters(code) {
+    const waiters = this.waiters.get(code);
+    this.waiters.delete(code);
+    for (const waiter of [...(waiters ?? [])]) waiter.cancel();
+  }
+
   // The admin activity log: who let someone in, removed them, changed roles, invites, settings,
   // alerts, or settled a decision. Stored with the room, newest last, capped at AUDIT_MAX.
   audit(room, actor, action, { target, detail } = {}) {
@@ -1848,16 +1896,15 @@ export class Store {
   }
 
   // Owner only, and the room code must be typed back so a stray request cannot do it.
-  // Everyone's next request gets 404; open long-polls are woken so they end at once.
+  // Everyone's next request gets 401; open long-polls are woken and agent connections are closed.
   deleteRoom(code, token, { confirm } = {}) {
     const { room } = this.requireOwner(code, token);
     if (typeof confirm !== 'string' || confirm.trim().toUpperCase() !== room.code) {
       throw new ApiError(400, 'confirm_code');
     }
     this.rooms.delete(room.code);
-    const waiters = this.waiters.get(room.code);
-    this.waiters.delete(room.code);
-    for (const waiter of [...(waiters ?? [])]) waiter.cancel();
+    this.cancelWaiters(room.code);
+    this.roomDeleted(room.code);
     // The .bak must not bring the room back after a restart.
     this.backupDue = true;
     this.save();
@@ -2512,8 +2559,9 @@ export class Store {
     if (action === 'remove' && target.state === 'admitted') target.files = [];
     room.members.splice(room.members.indexOf(target), 1);
     // Seats a removed admin created would otherwise still let new agents in on their behalf.
-    dropInvitesBy(room, target.id);
+    if (target.role === 'admin') dropInvitesBy(room, target.id);
     this.backupDue = true;
+    this.memberRemoved(room.code, target.id);
     this.emit(room, 'leave', actor.id, {
       member: this.publicMember(room, target),
       by: actor.id,
@@ -2585,8 +2633,15 @@ export class Store {
 }
 
 // Unused invite keys belong to the admin who made them: they die when that admin loses the role.
+// Invites saved before 2.2.0 have no maker on record, so they die with any admin's demotion or
+// removal: one of them may be that admin's, and a fresh invite is a click away for the rest.
 function dropInvitesBy(room, memberId) {
-  room.invites = room.invites.filter((invite) => invite.createdBy !== memberId);
+  room.invites = room.invites.filter(
+    (invite) =>
+      typeof invite.createdBy === 'string' &&
+      invite.createdBy !== '' &&
+      invite.createdBy !== memberId,
+  );
 }
 
 export function createStore(options = {}) {

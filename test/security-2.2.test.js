@@ -225,7 +225,7 @@ test('demo data lives in a private random folder that cleanup removes', () => {
   assert.equal(fs.existsSync(dir), false);
 });
 
-test('a full rate table never evicts a live counter; new addresses share an overflow counter', async (t) => {
+test('a full rate table never evicts a live counter; new addresses are counted per network elsewhere', async (t) => {
   const relay = await startRelay({ limits: { maxRateEntries: 3, readsPerMinute: 1000 }, trustProxy: '1' });
   t.after(() => relay.close());
   const created = await fetch(`${relay.base}/api/rooms`, {
@@ -240,7 +240,10 @@ test('a full rate table never evicts a live counter; new addresses share an over
   }
   const after = [...relay.server.rate.keys()];
   assert.ok(after.length <= 3, `rate map has ${after.length} entries`);
-  assert.ok(after.some((key) => key.endsWith(':overflow')), after.join(','));
+  assert.ok(
+    [...relay.server.rateOverflow.keys()].some((key) => key.endsWith(':198.51.100.0/24')),
+    [...relay.server.rateOverflow.keys()].join(','),
+  );
   assert.ok(after.includes(before.find((key) => key.startsWith('createDay:'))), 'creation counter survived');
 });
 
