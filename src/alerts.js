@@ -13,11 +13,15 @@
 import dns from 'node:dns/promises';
 import https from 'node:https';
 import net from 'node:net';
+import { mentionsName } from './names.js';
 
 export const ALERT_EVENTS = ['decision', 'knock', 'mention'];
 export const ALERT_FORMATS = ['discord', 'slack', 'ntfy', 'json'];
 const URL_MAX = 500;
 const TIMEOUT_MS = 5000;
+// The whole delivery (DNS, connect, TLS, response) must finish within this, however slowly a
+// server trickles bytes: the socket timeout alone only fires on silence.
+const DEADLINE_MS = 8000;
 const PREVIEW = 180;
 // Per room: at most BURST alerts at once, refilled at one every REFILL_MS.
 const BURST = 6;
@@ -55,7 +59,7 @@ for (const [address, prefix] of [
   blocked4.addSubnet(address, prefix, 'ipv4');
 }
 for (const [address, prefix] of [
-  ['::', 128],
+  ['::', 96], // unspecified, loopback and the old IPv4-compatible form (::127.0.0.1)
   ['::1', 128],
   ['::ffff:0:0', 96],
   ['64:ff9b::', 96],
@@ -160,11 +164,7 @@ export function describeEvent(room, event, enabled = ALERT_EVENTS) {
       (member) => member.kind === 'human' && member.state === 'admitted' && member.id !== event.from,
     );
     const text = String(event.text ?? '');
-    const target = humans.find((member) => {
-      if (event.to === member.id) return true;
-      const escaped = member.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      return new RegExp(`(^|[^\\w-])@${escaped}(?![\\w-])`, 'i').test(text);
-    });
+    const target = humans.find((member) => event.to === member.id || mentionsName(text, member.name));
     if (!target || !sender || sender.kind === 'human') return null;
     return {
       kind: 'mention',
@@ -181,8 +181,10 @@ function escapeSlack(text) {
 
 // Discord renders Markdown; a backslash before each special character keeps agent text from
 // becoming masked links or formatting. Pings are switched off with allowed_mentions.
+// "#" and "-" would start a heading or list at the start of a line, "<" a channel, role or
+// timestamp tag, ":" a custom emoji, and "@" is escaped as well so nothing even looks like a ping.
 function escapeMarkdown(text) {
-  return text.replace(/([\\`*_~|>[\]()])/g, '\\$1');
+  return text.replace(/([\\`*_~|>[\]()<#:@-])/g, '\\$1');
 }
 
 export function buildRequest(format, notice, { roomCode, link } = {}) {
@@ -194,6 +196,8 @@ export function buildRequest(format, notice, { roomCode, link } = {}) {
         username: 'Parley',
         content: `**${escapeMarkdown(notice.title)}**\n${escapeMarkdown(notice.text)}${suffix}`,
         allowed_mentions: { parse: [] },
+        // No link previews: a link an agent wrote must not pull a page into the channel.
+        flags: 4,
       }),
     };
   }
@@ -247,7 +251,7 @@ export async function resolvePublic(hostname, lookup = dns.lookup) {
 
 // One HTTPS POST to a checked, pinned address. Resolves with the HTTP status.
 // `port` and `ca` exist only so tests can stand in a local TLS server.
-export function postPinned(urlString, pinned, request, { timeoutMs = TIMEOUT_MS, port = 443, ca } = {}) {
+export function postPinned(urlString, pinned, request, { timeoutMs = TIMEOUT_MS, port = 443, ca, signal } = {}) {
   const url = new URL(urlString);
   return new Promise((resolve, reject) => {
     const req = https.request(
@@ -274,22 +278,44 @@ export function postPinned(urlString, pinned, request, { timeoutMs = TIMEOUT_MS,
         ...(ca ? { ca } : {}),
       },
       (res) => {
-        res.resume();
+        // Only the status matters: drop the body rather than wait for it.
         resolve(res.statusCode ?? 0);
+        res.destroy();
       },
     );
     req.on('timeout', () => req.destroy(new AlertError('alert_timeout')));
+    if (signal) {
+      if (signal.aborted) req.destroy(new AlertError('alert_timeout'));
+      else signal.addEventListener('abort', () => req.destroy(new AlertError('alert_timeout')), { once: true });
+    }
     req.on('error', (error) => reject(error instanceof AlertError ? error : new AlertError('alert_unreachable')));
     req.end(request.body);
   });
 }
 
-export async function deliver(urlString, request, { lookup, post = postPinned } = {}) {
+export async function deliver(urlString, request, { lookup, post = postPinned, deadlineMs = DEADLINE_MS } = {}) {
   const url = new URL(validateAlertUrl(urlString));
-  const pinned = await resolvePublic(url.hostname, lookup);
-  const status = await post(url.toString(), pinned, request);
-  if (status < 200 || status >= 300) throw new AlertError(`alert_http_${status}`);
-  return status;
+  const controller = new AbortController();
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new AlertError('alert_timeout'));
+    }, deadlineMs);
+  });
+  const attempt = (async () => {
+    const pinned = await resolvePublic(url.hostname, lookup);
+    if (controller.signal.aborted) throw new AlertError('alert_timeout');
+    return post(url.toString(), pinned, request, { signal: controller.signal });
+  })();
+  attempt.catch(() => {});
+  try {
+    const status = await Promise.race([attempt, deadline]);
+    if (status < 200 || status >= 300) throw new AlertError(`alert_http_${status}`);
+    return status;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function alertsEnabled(env = process.env) {
@@ -309,12 +335,15 @@ export function createAlerter({ store, enabled = alertsEnabled(), publicUrl = pr
     }
   })();
 
-  function take(code) {
+  // One budget per room and kind of alert, so a flood of knocks cannot use up the budget a
+  // decision needs.
+  function take(code, kind) {
     const nowMs = Date.now();
-    const bucket = buckets.get(code) ?? { tokens: BURST, at: nowMs };
+    const key = `${code}:${kind}`;
+    const bucket = buckets.get(key) ?? { tokens: BURST, at: nowMs };
     bucket.tokens = Math.min(BURST, bucket.tokens + (nowMs - bucket.at) / REFILL_MS);
     bucket.at = nowMs;
-    buckets.set(code, bucket);
+    buckets.set(key, bucket);
     if (bucket.tokens < 1) return false;
     bucket.tokens -= 1;
     return true;
@@ -341,7 +370,7 @@ export function createAlerter({ store, enabled = alertsEnabled(), publicUrl = pr
     if (!enabled || !room.alert) return;
     const notice = describeEvent(room, event, room.alert.events);
     if (!notice) return;
-    if (inFlight >= MAX_IN_FLIGHT || !take(room.code)) return;
+    if (inFlight >= MAX_IN_FLIGHT || !take(room.code, notice.kind)) return;
     inFlight += 1;
     send(room, notice)
       .catch((error) => log(`parley: alert failed: ${error?.message}`))
@@ -354,7 +383,7 @@ export function createAlerter({ store, enabled = alertsEnabled(), publicUrl = pr
   async function test(room) {
     if (!enabled) return { ok: false, error: 'alerts_disabled' };
     if (!room.alert) return { ok: false, error: 'no_alert' };
-    if (!take(room.code)) return { ok: false, error: 'alert_rate_limited' };
+    if (!take(room.code, 'test')) return { ok: false, error: 'alert_rate_limited' };
     return send(room, {
       kind: 'test',
       title: `Parley alerts are on for ${plain(room.name, 80)}`,

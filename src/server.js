@@ -101,7 +101,7 @@ export function parseAllowedHosts(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
   const hosts = value
     .split(',')
-    .map((entry) => entry.trim().toLowerCase().replace(/^\[|\]$/g, ''))
+    .map((entry) => entry.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, ''))
     .filter(Boolean);
   return hosts.length ? hosts : null;
 }
@@ -111,7 +111,8 @@ export const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '::1'];
 function requestHostname(req) {
   const raw = String(req.headers.host ?? '').trim().toLowerCase();
   if (raw.startsWith('[')) return raw.slice(1, raw.indexOf(']') > 0 ? raw.indexOf(']') : undefined);
-  return raw.replace(/:\d*$/, '');
+  // "localhost." is the same name as "localhost" (a fully qualified name ends in a dot).
+  return raw.replace(/:\d*$/, '').replace(/\.$/, '');
 }
 
 export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey, allowedHosts, alerts = {} } = {}) {

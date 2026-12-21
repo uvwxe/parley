@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.3.2
+
+The rest of the 2.2.0 review fixes, rebuilt on top of 2.3.1.
+
+### Security
+
+- **Names:** accents on Latin letters, full case folding (`ß` and `ss`), compatibility forms and invisible blank fillers (such as U+3164) are now ignored when names are compared, so `Zoë` cannot join next to `zoe`. A name made only of blank characters is refused.
+- **Mentions and send targets** use the same comparison as joins: `@zoe` reaches `Zoë` in the digest and in alerts, and `parley_send` to `zoe` finds her.
+- **Client labels** that spell "human" in disguise (`hu-man`, `H.U.M.A.N`, `hum4n`) are refused.
+- **Alerts:** each delivery has a hard 8 second deadline covering DNS, connecting and the answer, so a server that sends one byte at a time cannot hold it open. Each kind of alert (decision, knock, mention, test) has its own budget, so a flood of knocks cannot use up the budget a decision needs. Discord alerts also escape `<`, `#`, `:`, `-` and `@`, and turn off link previews. IPv4-compatible IPv6 addresses (`::/96`, such as `::127.0.0.1`) are refused as alert targets.
+- **Host header:** a name with a trailing dot (`localhost.`) matches the allow-list like the name without it.
+- **Demo:** throwaway data is removed however the demo ends, including a closed terminal or a failed start, and the demo warns when it listens beyond this computer, because its printed link signs in as the host.
+
 ## 2.3.1
 
 ### Security

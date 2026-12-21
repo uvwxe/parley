@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { claimsHuman, mentionsName, nameKey } from './names.js';
 import { ALERT_EVENTS, ALERT_FORMATS, AlertError, detectFormat, maskAlertUrl, validateAlertUrl } from './alerts.js';
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -158,7 +159,7 @@ function cleanClient(value) {
     .replace(/\s+/g, '-')
     .replace(/[^A-Za-z0-9._+-]/g, '')
     .replace(/^[^A-Za-z0-9]+/, '');
-  if (/human/i.test(client)) throw new ApiError(400, 'invalid_client');
+  if (claimsHuman(client)) throw new ApiError(400, 'invalid_client');
   if (raw && !client) throw new ApiError(400, 'invalid_client');
   return redact(client);
 }
@@ -180,7 +181,7 @@ const INVALID_NAME = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 
 // Names are compared after NFKC folding, so a full-width or stylised copy of a name ("ａlex",
 // "𝐚𝐥𝐞𝐱") counts as the same name and is refused as taken.
-export const nameKey = (name) => String(name).normalize('NFKC').toLowerCase();
+export { nameKey };
 
 // A name that mixes Latin with Cyrillic or Greek letters is almost always a lookalike of
 // another member ("аlex" with a Cyrillic а), so it is refused.
@@ -195,6 +196,8 @@ function validateName(name) {
   if (name.length > LIMITS.name) throw new ApiError(400, 'name_too_long');
   const folded = name.normalize('NFKC');
   if (LATIN.test(folded) && LOOKALIKE_SCRIPTS.test(folded)) throw new ApiError(400, 'invalid_name');
+  // A name made only of invisible or blank characters would look like no name at all.
+  if (!nameKey(name)) throw new ApiError(400, 'invalid_name');
 }
 
 // Task events carry only the latest note, so a long note history is not re-sent with every change.
@@ -1270,7 +1273,6 @@ export class Store {
         list.push(value);
       }
     };
-    const mentionRe = new RegExp(`(^|[^\\w-])@${member.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`, 'i');
 
     for (const event of this.visibleEvents(member, room.events.filter((e) => e.seq > from))) {
       if (event.type === 'message') {
@@ -1278,7 +1280,7 @@ export class Store {
         const entry = authors.get(event.from) ?? { id: event.from, name: nameOf(event.from), count: 0 };
         entry.count += 1;
         authors.set(event.from, entry);
-        if (event.from !== member.id && (event.to === member.id || mentionRe.test(event.text ?? ''))) {
+        if (event.from !== member.id && (event.to === member.id || mentionsName(event.text ?? '', member.name))) {
           out.mentionsOfYou += 1;
         }
       } else if (event.type === 'task' && event.task) {

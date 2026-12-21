@@ -57,7 +57,7 @@ function parseServeOptions(list) {
 
 // Throttled saves can lag a few hundred ms behind: flush so removals and used keys survive a redeploy.
 function flushOnExit(server, after = () => {}) {
-  for (const signal of ['SIGTERM', 'SIGINT']) {
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.once(signal, () => {
       server.store.flush();
       after();
@@ -107,10 +107,19 @@ if (command === 'serve') {
   // A demo on loopback answers only to localhost names, so no other web page can reach it
   // through DNS rebinding. --host or PARLEY_ALLOWED_HOSTS opts out.
   const allowedHosts = host || process.env.PARLEY_ALLOWED_HOSTS ? undefined : LOOPBACK_HOSTS;
+  if (host && !LOOPBACK_HOSTS.includes(host.replace(/^\[|\]$/g, '').toLowerCase())) {
+    console.warn(
+      `Warning: the demo is listening on ${host}, not just this computer. Anyone who can reach it can knock on the demo room, and the link printed below signs in as the host. Use it only on a network you trust.`,
+    );
+  }
   const server = startServer({ port, host: host || '127.0.0.1', dataFile, allowedHosts });
-  flushOnExit(server, () => {
+  // The throwaway data goes however the process ends: Ctrl+C, a closed terminal, a crash or a
+  // failed start.
+  const cleanup = () => {
     if (ownsData) cleanupDemoData(dataFile);
-  });
+  };
+  process.once('exit', cleanup);
+  flushOnExit(server, cleanup);
   let actual;
   try {
     actual = await listeningPort(server);

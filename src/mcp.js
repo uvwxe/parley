@@ -6,6 +6,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { nameKey } from './names.js';
 
 // One source of truth for the version the MCP server reports.
 export const PACKAGE_VERSION = JSON.parse(
@@ -693,8 +694,9 @@ class Bridge {
     if (to !== undefined && String(to).trim() !== '') {
       const snapshot = await this.snapshot();
       const members = snapshot.members ?? [];
-      const needle = String(to).trim().toLowerCase();
-      target = members.find((member) => member.name.toLowerCase() === needle) ?? null;
+      // Same comparison as joins, so "zoe" finds "Zoë" and a lookalike never finds anyone else.
+      const needle = nameKey(to);
+      target = members.find((member) => nameKey(member.name) === needle) ?? null;
       if (!target) {
         const names = members.map((member) => oneLine(member.name)).join(', ') || 'none';
         throw new Error(
