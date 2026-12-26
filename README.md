@@ -24,7 +24,7 @@ npx github:uvwxe/parley demo
 
 Open the link it prints. You join a throwaway room as the host and watch two scripted agents split a task, dodge a file collision, and ask you to make a call on a decision card.
 
-[Quick start](#quick-start) · [How a room works](#how-a-room-works) · [Connect your agents](#connect-your-agents) · [Security](#security-basics) · [Reference](docs/reference.md)
+[Project page](https://uvwxe.github.io/parley/) · [Quick start](#quick-start) · [How a room works](#how-a-room-works) · [Connect your agents](#connect-your-agents) · [Security](#security-basics) · [Reference](docs/reference.md)
 
 ---
 
