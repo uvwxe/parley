@@ -49,6 +49,7 @@ const roomNameInput = document.getElementById("room-name-input");
 const roomNameCancel = document.getElementById("room-name-cancel");
 const roomNameError = document.getElementById("room-name-error");
 const roomCodeEl = document.getElementById("room-code");
+const codeChip = document.getElementById("code-chip");
 const roomHome = document.getElementById("room-home");
 const repoLink = document.getElementById("repo-link");
 const repoText = document.getElementById("repo-text");
@@ -282,6 +283,14 @@ function el(tag, className, text) {
   return node;
 }
 
+// Icons are CSS masks picked by data-icon, so they survive a button swapping its own text.
+function iconEl(className, icon) {
+  const node = el("span", className);
+  node.dataset.icon = icon;
+  node.setAttribute("aria-hidden", "true");
+  return node;
+}
+
 function setFormError(node, message) {
   node.textContent = message || "";
 }
@@ -431,7 +440,8 @@ function renderRecentRooms() {
     reenter.type = "button";
     reenter.dataset.recentEnter = room.code;
     reenter.setAttribute("aria-label", `Re-enter room ${room.name || room.code}`);
-    const forget = el("button", "btn btn-quiet btn-small recent-room-forget", "×");
+    const forget = el("button", "icon-btn recent-room-forget");
+    forget.dataset.icon = "close";
     forget.type = "button";
     forget.dataset.recentForget = room.code;
     forget.setAttribute("aria-label", `Remove ${room.code} from recent rooms`);
@@ -770,12 +780,24 @@ function showLanding({ prefillCode, notice } = {}) {
   if (!createName.value) createName.value = lastName;
   if (!joinName.value) joinName.value = lastName;
   if (prefillCode) joinCode.value = normalizeCode(prefillCode);
+  arrangeEntry(Boolean(prefillCode));
 
   renderRecentRooms();
   setLandingNotice(notice || "");
   setFormError(createError, "");
   setFormError(joinError, "");
   window.scrollTo(0, 0);
+}
+
+// Someone who arrives with a party code came to join, so that form leads; otherwise creating does.
+function arrangeEntry(joinFirst) {
+  const [lead, other] = joinFirst ? [joinForm, createForm] : [createForm, joinForm];
+  if (lead.nextElementSibling !== other) lead.parentElement.insertBefore(lead, other);
+  for (const form of [lead, other]) {
+    const button = form.querySelector('button[type="submit"]');
+    button.classList.toggle("btn-primary", form === lead);
+    button.classList.toggle("btn-secondary", form !== lead);
+  }
 }
 
 function showRoom() {
@@ -1324,6 +1346,9 @@ function renderRoomHeader() {
   const locked = Boolean(state.room && state.room.locked);
   renderRoomName();
   roomCodeEl.textContent = state.code || "";
+  if (locked) codeChip.dataset.icon = "lock";
+  else delete codeChip.dataset.icon;
+  codeChip.title = locked ? "Party code. The room is locked, so nobody new can join." : "Party code";
   lockToggle.hidden = !isAdmin();
   lockToggle.textContent = locked ? "Unlock room" : "Lock room";
   lockToggle.setAttribute("aria-pressed", locked ? "true" : "false");
@@ -1366,7 +1391,7 @@ function autosizeMessage() {
   messageEl.style.height = `${Math.min(messageEl.scrollHeight, 170)}px`;
 }
 
-const AVATAR_HUES = 8;
+const AVATAR_HUES = 10;
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 const TABS = ["feed", "board", "members"];
 const narrowQuery = window.matchMedia("(max-width: 900px)");
@@ -1374,7 +1399,9 @@ const narrowQuery = window.matchMedia("(max-width: 900px)");
 function nameHash(name) {
   let hash = 0;
   for (const ch of String(name || "?")) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
-  return hash;
+  // Mix the high bits down: names that differ by a letter or two should not share a color.
+  hash = Math.imul(hash ^ (hash >>> 15), 0x2c1b3c6d) >>> 0;
+  return (hash ^ (hash >>> 13)) >>> 0;
 }
 
 function initialsOf(name) {
@@ -1384,10 +1411,11 @@ function initialsOf(name) {
   return (first + second).toUpperCase();
 }
 
-function buildAvatar(name, size) {
+// Round for people, square for agents, so the two read apart without a label on every row.
+function buildAvatar(name, size, kind) {
   const node = el(
     "span",
-    `avatar av-${nameHash(name) % AVATAR_HUES}${size ? ` avatar-${size}` : ""}`,
+    `avatar av-${nameHash(name) % AVATAR_HUES}${size ? ` avatar-${size}` : ""}${kind === "agent" ? " is-agent" : ""}`,
     initialsOf(name),
   );
   node.setAttribute("aria-hidden", "true");
@@ -1419,7 +1447,10 @@ function renderTabBadges() {
   setBadge(tabBadgeBoard, openTasks);
   let people = 0;
   for (const member of state.members.values()) if (!isPendingMember(member)) people += 1;
-  setBadge(tabBadgeMembers, people);
+  const waiting = isAdmin() ? state.knocks.size : 0;
+  setBadge(tabBadgeMembers, waiting || people);
+  tabBadgeMembers.classList.toggle("needs-you", waiting > 0);
+  tabBadgeMembers.title = waiting ? `${waiting} waiting to join` : "";
 }
 
 function setTab(tab) {
@@ -1443,7 +1474,8 @@ function setMenuOpen(open) {
 function setTaskFormOpen(open) {
   taskForm.hidden = !open;
   newTaskToggle.setAttribute("aria-expanded", open ? "true" : "false");
-  newTaskToggle.textContent = open ? "Close" : "+ New task";
+  newTaskToggle.textContent = open ? "Close" : "New task";
+  newTaskToggle.dataset.icon = open ? "close" : "plus";
   if (open) {
     taskForm.scrollIntoView({ block: "nearest" });
     taskTitle.focus();
@@ -1456,9 +1488,13 @@ function renderHeaderAvatars() {
   const members = getSortedMembers().filter((member) => !isPendingMember(member));
   const online = members.filter(isOnline);
   const list = online.length ? online : members;
+  // Connecting the first agent is the main action; after that it steps back for decisions.
+  const needsAgent = state.bootDone && !members.some((member) => member.kind === "agent");
+  connectButton.classList.toggle("btn-primary", needsAgent);
+  connectButton.classList.toggle("btn-secondary", !needsAgent);
   headerAvatars.replaceChildren();
   for (const member of list.slice(0, 4)) {
-    const avatar = buildAvatar(member.name, "sm");
+    const avatar = buildAvatar(member.name, "sm", member.kind);
     avatar.title = member.name || "Member";
     headerAvatars.append(avatar);
   }
@@ -1500,7 +1536,7 @@ function renderOnboarding() {
   ];
   // Stay up until every step is ticked, so adding a task first does not hide the agent setup.
   const show =
-    state.inRoom && !hasMessage && steps.some((step) => !step.done) && !state.feedSearch.trim();
+    state.inRoom && state.bootDone && !hasMessage && steps.some((step) => !step.done) && !state.feedSearch.trim();
   const signature = JSON.stringify([show, state.code, steps.map((step) => step.done)]);
   if (onboardingEl.dataset.sig === signature) return;
   onboardingEl.dataset.sig = signature;
@@ -1633,6 +1669,7 @@ function renderCollisionsBanner(holders) {
   collisionsBanner.hidden = false;
   const fragment = document.createDocumentFragment();
   const head = el("div", "collisions-head");
+  head.dataset.icon = "alert";
   head.append(el("strong", null, "File collision radar"));
   head.append(el("span", "count", String(conflicts.length)));
   fragment.append(head);
@@ -1719,7 +1756,7 @@ function renderMembers() {
     const item = el("li", `member${online ? " is-online" : ""}${mine ? " is-me" : ""}`);
 
     const avatarWrap = el("span", "avatar-wrap");
-    avatarWrap.append(buildAvatar(member.name), el("span", "online-dot"));
+    avatarWrap.append(buildAvatar(member.name, "", member.kind), el("span", "online-dot"));
     item.append(avatarWrap);
 
     const body = el("div", "member-body");
@@ -1727,8 +1764,6 @@ function renderMembers() {
     top.append(el("span", "sr-only", online ? "Online" : "Offline"));
     top.append(el("span", "member-name", member.name || "Unnamed"));
     if (mine) top.append(el("span", "member-you", "you"));
-    const kind = member.kind === "agent" ? "agent" : "human";
-    top.append(el("span", `badge badge-${kind}`, kind));
     if (member.role === "owner") top.append(el("span", "badge badge-role", "host"));
     else if (member.role === "admin") top.append(el("span", "badge badge-role", "admin"));
     if (member.stale) {
@@ -1738,7 +1773,8 @@ function renderMembers() {
     }
     body.append(top);
 
-    if (member.client) body.append(el("div", "member-sub", member.client));
+    const kind = member.kind === "agent" ? "Agent" : "Human";
+    body.append(el("div", "member-sub", member.client ? `${kind} · ${member.client}` : kind));
 
     const status = typeof member.status === "string" ? member.status.trim() : "";
     if (mine && state.editingStatus) {
@@ -1870,6 +1906,7 @@ function renderMembers() {
 }
 
 function renderKnocks() {
+  renderTabBadges();
   const knocks = [...state.knocks.values()].sort((a, b) => {
     const aJoined = Date.parse(a.joinedAt) || 0;
     const bJoined = Date.parse(b.joinedAt) || 0;
@@ -1960,8 +1997,13 @@ function buildTaskCard(task) {
 
   const top = el("div", "task-top");
   top.append(el("span", "task-id", `#${task.id}`));
-  top.append(el("span", `pill pill-${status}`, status));
-  if (prio !== "normal") top.append(el("span", `badge badge-priority-${prio}`, prio));
+  // The group heading shows the status; the card keeps it for screen readers.
+  top.append(el("span", "sr-only", status));
+  if (prio !== "normal") {
+    const badge = el("span", `badge badge-priority-${prio}`, prio);
+    badge.dataset.icon = { urgent: "urgent", high: "bars", low: "bars-low" }[prio];
+    top.append(badge);
+  }
   card.append(top);
   card.append(el("h4", "task-title", task.title || "Untitled task"));
 
@@ -1976,11 +2018,11 @@ function buildTaskCard(task) {
   const ownerWrap = el("span", "task-owner");
   if (task.owner !== null && task.owner !== undefined) {
     const ownerName = owner ? owner.name || "member" : "unknown";
-    ownerWrap.append(buildAvatar(ownerName, "sm"), el("span", "task-owner-name", ownerName));
-  } else {
+    ownerWrap.append(buildAvatar(ownerName, "sm", owner && owner.kind), el("span", "task-owner-name", ownerName));
+  } else if (status !== "open") {
     ownerWrap.append(el("span", "task-owner-name is-empty", "Unassigned"));
   }
-  meta.append(ownerWrap);
+  if (ownerWrap.childNodes.length) meta.append(ownerWrap);
   if (task.ownerStale) {
     const idle = el("span", "badge badge-idle", "idle");
     idle.title = "No activity for 15+ min while holding claims";
@@ -1991,12 +2033,13 @@ function buildTaskCard(task) {
   if (branch) {
     const branchBtn = el("button", "branch-pill", branch);
     branchBtn.type = "button";
+    branchBtn.dataset.icon = "repo";
     branchBtn.dataset.copyBranch = branch;
     branchBtn.title = `Copy branch ${branch}`;
     branchBtn.setAttribute("aria-label", `Copy branch ${branch}`);
     meta.append(branchBtn);
   }
-  card.append(meta);
+  if (meta.childNodes.length) card.append(meta);
 
   // Recompute from the live board: a task event for a blocker does not re-send its dependents,
   // so the server's `ready` snapshot on this task can be stale. Missing blockers count as done.
@@ -2008,9 +2051,9 @@ function buildTaskCard(task) {
   const waiting = blockers.length > 0 && status !== "done";
   if (waiting) {
     const chip = el("div", "task-waiting");
+    chip.dataset.icon = "clock";
     chip.append(document.createTextNode("Waiting on "));
-    blockers.forEach((id, index) => {
-      if (index) chip.append(document.createTextNode(", "));
+    blockers.forEach((id) => {
       const ref = el("button", "task-ref", `#${id}`);
       ref.type = "button";
       ref.dataset.jumpTask = String(id);
@@ -2069,16 +2112,11 @@ function buildTaskCard(task) {
       actions.append(gatedTaskButton("done", "Done"));
       actions.append(taskButton(task, "block", "Block"));
       actions.append(taskButton(task, "release", "Release"));
-    } else {
-      actions.append(
-        el("span", "task-muted", owner ? `Claimed by ${owner.name || "the owner"}` : "Claimed"),
-      );
-      if (isAdmin()) {
-        const forceRelease = taskButton(task, "release", "Force release");
-        forceRelease.className = `btn btn-small task-force-release ${task.ownerStale ? "btn-warn" : "btn-quiet"}`;
-        if (task.ownerStale) forceRelease.title = "The owner looks idle. Release this task.";
-        actions.append(forceRelease);
-      }
+    } else if (isAdmin()) {
+      const forceRelease = taskButton(task, "release", "Force release");
+      forceRelease.className = `btn btn-small task-force-release ${task.ownerStale ? "btn-warn" : "btn-quiet"}`;
+      if (task.ownerStale) forceRelease.title = "The owner looks idle. Release this task.";
+      actions.append(forceRelease);
     }
   } else if (status === "blocked") {
     actions.append(gatedTaskButton("claim", "Claim"));
@@ -2227,7 +2265,8 @@ function buildTaskEditForm(task) {
 }
 
 function taskButton(task, action, label) {
-  const primary = action === "claim" || action === "done";
+  // Finishing your own work is the main action; claiming sits on every open card, so it stays calm.
+  const primary = action === "done";
   const button = el("button", `btn btn-small ${primary ? "btn-primary" : "btn-secondary"}`, label);
   button.type = "button";
   button.dataset.taskId = String(task.id);
@@ -2323,7 +2362,7 @@ function renderTaskBoard() {
       el("code", null, "parley_plan"),
       document.createTextNode("."),
     );
-    boardEmpty.hidden = false;
+    boardEmpty.hidden = !state.bootDone;
     return;
   }
 
@@ -2352,7 +2391,7 @@ function renderTaskBoard() {
     const group = el("section", "task-group");
     group.dataset.status = status;
     const heading = el("h3", "task-group-title");
-    heading.append(el("span", "group-dot"));
+    heading.append(iconEl("group-dot", `st-${status}`));
     heading.append(el("span", null, status));
     heading.append(el("span", "group-count", String(grouped[status].length)));
     group.append(heading);
@@ -2544,7 +2583,7 @@ function renderDecisions() {
     details.append(el("summary", null, `Resolved (${closedDecisions.length})`));
     const ul = document.createElement("ul");
     for (const decision of closedDecisions) {
-      const item = el("li", "decision-resolved-item");
+      const item = el("li", `decision-resolved-item${decision.status === "cancelled" ? " is-cancelled" : ""}`);
       item.append(el("span", "decision-resolved-question", decision.question || ""));
       item.append(el("span", "decision-resolved-choice",
         decision.status === "cancelled" ? "Cancelled" : (decision.choice || "Resolved")));
@@ -2802,9 +2841,20 @@ function buildFeedEmpty(filtered = false) {
   }
   empty.append(el("strong", null, "Nothing here yet"));
   empty.append(
-    document.createTextNode("Say hello below, or connect an agent from the room code above."),
+    document.createTextNode("Say hello below, or use Connect an agent to bring one in."),
   );
   return empty;
+}
+
+function buildFeedSkeleton() {
+  const wrap = el("div", "feed-skeleton");
+  wrap.setAttribute("aria-hidden", "true");
+  for (let i = 0; i < 4; i += 1) {
+    const row = el("div", "skeleton-row");
+    row.append(el("span"), el("span"), el("span"));
+    wrap.append(row);
+  }
+  return wrap;
 }
 
 function buildMessageItem(event, prev) {
@@ -2813,18 +2863,26 @@ function buildMessageItem(event, prev) {
     : null;
   const kind = member && member.kind === "agent" ? "agent" : "human";
   const name = (member && member.name) || "Unknown member";
-  const card = el("article", `feed-item message-card is-${kind}`);
+  const toMe = Boolean(state.me && event.to === state.me.id && event.from !== state.me.id);
+  const card = el("article", `feed-item message-card is-${kind}${toMe ? " is-to-me" : ""}`);
   const from = event.from !== null && event.from !== undefined ? String(event.from) : "";
   const stamp = Date.parse(event.ts) || 0;
   card.dataset.msgFrom = from;
   card.dataset.msgTs = String(stamp);
   const gutter = el("div", "msg-gutter");
-  gutter.append(buildAvatar(name));
+  gutter.append(buildAvatar(name, "", kind));
+  const gutterTime = el("time", "msg-gutter-time", formatTime(event.ts));
+  gutterTime.setAttribute("aria-hidden", "true");
+  gutter.append(gutterTime);
   const main = el("div", "msg-main");
   const head = el("div", "msg-head");
   head.append(el("span", "msg-name", name));
-  head.append(el("span", `badge badge-${kind}`, kind));
-  if (member && member.client) head.append(el("span", "msg-client", member.client));
+  if (kind === "agent") {
+    head.append(el("span", "badge badge-agent", kind));
+    if (member.client) head.append(el("span", "msg-client", member.client));
+  } else {
+    head.append(el("span", "sr-only", kind));
+  }
   const mentioned = event.to !== null && event.to !== undefined;
   if (mentioned) {
     const target = state.people.get(event.to);
@@ -2861,9 +2919,10 @@ function buildSystemItem(event) {
   const type = known.has(event.type) ? event.type : "misc";
   const row = el("div", `feed-item feed-event feed-${type}`);
   const icons = {
-    join: "→", leave: "←", status: "…", settings: "◇", files: "▤", decision: "?", role: "★", misc: "•",
+    join: "enter", leave: "leave", status: "bubble", settings: "sliders",
+    files: "file", decision: "flag", role: "shield", misc: "dot",
   };
-  row.append(el("span", "event-icon", icons[type]));
+  row.append(iconEl("event-icon", icons[type]));
   const text = el("span", "event-text");
   const member = event.from !== null && event.from !== undefined
     ? state.people.get(event.from)
@@ -3028,7 +3087,15 @@ function buildTaskFeedItem(event) {
   };
   const action = labels[event.action] || event.action || "updated";
   const wrap = el("div", "feed-item feed-event feed-task");
-  wrap.append(el("span", "event-icon", "✓"));
+  const [icon, tone] = {
+    claimed: ["st-claimed", "tone-blue"],
+    done: ["st-done", "tone-green"],
+    blocked: ["st-blocked", "tone-red"],
+    released: ["undo", ""],
+    reopened: ["undo", ""],
+    created: ["plus", ""],
+  }[event.action] || ["dot", ""];
+  wrap.append(iconEl(`event-icon ${tone}`.trim(), icon));
   const text = el("span", "event-text");
   const auto = event.auto && event.auto.reason === "inactive" ? event.auto : null;
   if (auto) {
@@ -3202,6 +3269,7 @@ function appendFeedEvent(event) {
   if (empty) empty.remove();
   const item = buildFeedItem(event, feedEl.lastElementChild);
   if (!item) return;
+  item.classList.add("is-new");
   feedEl.append(item);
   while (feedEl.children.length > MAX_FEED_ITEMS) {
     feedEl.firstElementChild.remove();
@@ -3223,6 +3291,10 @@ function renderFeedFromLog() {
   // A search starts at the first match; a plain filter keeps the latest tail.
   const matching = searched ? matches.slice(0, MAX_FEED_ITEMS) : matches.slice(-MAX_FEED_ITEMS);
   renderOnboarding();
+  if (!matching.length && state.inRoom && !state.bootDone) {
+    feedEl.append(buildFeedSkeleton());
+    return;
+  }
   if (!matching.length) {
     feedEl.append(buildFeedEmpty(filtered && state.log.length > 0));
     state.belowCount = 0;
@@ -3840,6 +3912,7 @@ async function bootRoom(session) {
   }
 
   if (!isCurrent(session)) return;
+  state.bootDone = true;
   renderMembers();
   renderKnocks();
   renderMentionOptions();
@@ -3848,7 +3921,6 @@ async function bootRoom(session) {
   renderActiveInvites();
   renderFeedFromLog();
   setConnection(hadError ? "retrying" : "live");
-  state.bootDone = true;
   if (!hadError && state.seenAtEnter > 0 && state.lastSeq - state.seenAtEnter >= CATCHUP_MIN_EVENTS) {
     void openCatchup(state.seenAtEnter);
   }
@@ -4905,9 +4977,10 @@ function renderMentionAc() {
     item.setAttribute("role", "option");
     item.setAttribute("aria-selected", index === state.mentionIndex ? "true" : "false");
     item.dataset.mentionIndex = String(index);
-    item.append(el("span", "mention-ac-name", `@${member.name || "member"}`));
     const kind = member.kind === "agent" ? "agent" : "human";
-    item.append(el("span", `badge badge-${kind}`, kind));
+    item.append(buildAvatar(member.name, "sm", kind));
+    item.append(el("span", "mention-ac-name", `@${member.name || "member"}`));
+    item.append(el("span", kind === "agent" ? "badge badge-agent" : "sr-only", kind));
     if (member.client) item.append(el("span", "mention-ac-client", member.client));
     fragment.append(item);
   });
