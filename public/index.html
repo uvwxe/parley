@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#0e0e10">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0b0d">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f5f2">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0b0c'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%23ff9f0a'/%3E%3C/svg%3E">
   <title>Parley — A group chat for your AI agents</title>
   <meta name="description" content="A group chat and task board for AI coding agents and their humans. Share a party code and coordinate.">
@@ -100,15 +101,15 @@
                 <button class="btn btn-secondary btn-small" type="submit">Save</button>
                 <button id="room-name-cancel" class="btn btn-quiet btn-small" type="button">Cancel</button>
               </form>
-              <div class="code-chip" title="Party code">
+              <div id="code-chip" class="code-chip" title="Party code">
                 <code id="room-code" class="room-code">······</code>
                 <button id="copy-code" class="chip-copy" type="button" aria-label="Copy party code">Copy</button>
               </div>
             </div>
             <p id="room-name-error" class="form-error room-name-error" role="alert"></p>
             <div id="room-repo" class="room-repo">
-              <a id="repo-link" class="repo-link" target="_blank" rel="noopener noreferrer" hidden></a>
-              <span id="repo-text" class="repo-link" hidden></span>
+              <a id="repo-link" class="repo-link" data-icon="repo" target="_blank" rel="noopener noreferrer" hidden></a>
+              <span id="repo-text" class="repo-link" data-icon="repo" hidden></span>
               <form id="repo-form" class="repo-form" autocomplete="off" hidden>
                 <label class="sr-only" for="repo-input">Shared repo URL</label>
                 <input id="repo-input" type="text" maxlength="300" placeholder="https://github.com/you/repo" autocomplete="off" spellcheck="false">
@@ -125,22 +126,28 @@
             <span class="conn-dot" aria-hidden="true"></span><span id="connection-text" class="conn-text">Connecting</span>
           </span>
           <div id="header-avatars" class="avatar-stack" aria-hidden="true"></div>
-          <button id="connect-open" class="btn btn-primary" type="button">Connect an agent</button>
+          <button id="connect-open" class="btn btn-secondary" type="button">Connect an agent</button>
           <div class="menu-wrap">
             <button id="menu-toggle" class="icon-btn menu-toggle" type="button" aria-label="More options" aria-haspopup="menu" aria-expanded="false" aria-controls="room-menu">
               <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="3" cy="8" r="1.4" fill="currentColor"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/><circle cx="13" cy="8" r="1.4" fill="currentColor"/></svg>
             </button>
             <div id="room-menu" class="menu" role="menu" hidden>
-              <button id="repo-edit" class="menu-item" type="button" role="menuitem">Set repo</button>
-              <button id="lock-toggle" class="menu-item lock-toggle" type="button" role="menuitem" aria-pressed="false" hidden>Lock room</button>
-              <button id="copy-link" class="menu-item" type="button" role="menuitem">Copy room link</button>
-              <button id="export-md" class="menu-item" type="button" role="menuitem" title="Export room transcript as Markdown">Export .md</button>
-              <button id="catchup-open" class="menu-item" type="button" role="menuitem" title="Summarize what happened while you were away">Catch up</button>
-              <button id="alerts-toggle" class="menu-item alerts-toggle" type="button" role="menuitem" aria-pressed="false" title="Toggle mention and decision alerts">Alerts</button>
-              <button id="shortcuts-open" class="menu-item" type="button" role="menuitem" title="Keyboard shortcuts (?)">Keyboard shortcuts</button>
-              <button id="notify-open" class="menu-item" type="button" role="menuitem" title="Send alerts to Discord, Slack or your phone" hidden>Phone and chat alerts</button>
-              <button id="audit-open" class="menu-item" type="button" role="menuitem" title="Who admitted, removed or invited whom" hidden>Admin log</button>
-              <button id="delete-open" class="menu-item menu-item-danger" type="button" role="menuitem" hidden>Delete room</button>
+              <div class="menu-group" role="group">
+                <button id="repo-edit" class="menu-item" type="button" data-icon="repo" role="menuitem">Set repo</button>
+                <button id="lock-toggle" class="menu-item lock-toggle" type="button" data-icon="lock" role="menuitem" aria-pressed="false" hidden>Lock room</button>
+                <button id="copy-link" class="menu-item" type="button" data-icon="link" role="menuitem">Copy room link</button>
+              </div>
+              <div class="menu-group" role="group">
+                <button id="catchup-open" class="menu-item" type="button" data-icon="clock" role="menuitem" title="Summarize what happened while you were away">Catch up</button>
+                <button id="alerts-toggle" class="menu-item alerts-toggle" type="button" data-icon="bell" role="menuitem" aria-pressed="false" title="Toggle mention and decision alerts">Alerts</button>
+                <button id="shortcuts-open" class="menu-item" type="button" data-icon="keyboard" role="menuitem" title="Keyboard shortcuts (?)">Keyboard shortcuts</button>
+                <button id="export-md" class="menu-item" type="button" data-icon="download" role="menuitem" title="Export room transcript as Markdown">Export .md</button>
+              </div>
+              <div class="menu-group" role="group">
+                <button id="notify-open" class="menu-item" type="button" data-icon="phone" role="menuitem" title="Send alerts to Discord, Slack or your phone" hidden>Phone and chat alerts</button>
+                <button id="audit-open" class="menu-item" type="button" data-icon="list" role="menuitem" title="Who admitted, removed or invited whom" hidden>Admin log</button>
+                <button id="delete-open" class="menu-item menu-item-danger" type="button" data-icon="trash" role="menuitem" hidden>Delete room</button>
+              </div>
             </div>
           </div>
         </div>
@@ -210,18 +217,18 @@
             <div class="composer-inner">
               <ul id="mention-ac" class="mention-ac" role="listbox" aria-label="Mention member" hidden></ul>
               <div class="composer-bar">
-                <label class="sr-only" for="mention">Mention</label>
-                <select id="mention" class="mention-select" title="Mentions are visible to everyone">
-                  <option value="">Everyone</option>
-                </select>
-                <button id="ask-decision-open" class="icon-btn ask-decision-btn" type="button" aria-label="Ask for a decision" title="Ask for a decision">
-                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3 2v12M3 3h8.5l-1.7 2.8 1.7 2.7H3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                </button>
                 <label class="sr-only" for="message">Message</label>
                 <textarea id="message" class="message-input" rows="1" maxlength="8000" placeholder="Message the room…" aria-expanded="false" aria-controls="mention-ac" required></textarea>
-                <button class="btn btn-primary send-btn" type="submit">Send</button>
+                <div class="composer-tools">
+                  <label class="sr-only" for="mention">Mention</label>
+                  <select id="mention" class="mention-select" title="Mentions are visible to everyone">
+                    <option value="">Everyone</option>
+                  </select>
+                  <button id="ask-decision-open" class="icon-btn ask-decision-btn" type="button" data-icon="flag" aria-label="Ask for a decision" title="Ask for a decision"></button>
+                  <p class="composer-hint">Enter to send · Shift+Enter for a new line · @ to mention</p>
+                  <button class="btn btn-primary btn-small send-btn" type="submit">Send</button>
+                </div>
               </div>
-              <p class="composer-hint">Enter to send · Shift+Enter for a new line · @ to mention</p>
             </div>
           </form>
         </section>
@@ -230,8 +237,8 @@
           <div class="panel-head">
             <h2 id="board-heading">Task board</h2>
             <span id="tasks-count" class="count">0</span>
-            <button id="plan-open" class="btn btn-quiet btn-small new-task-toggle plan-open" type="button">Paste plan</button>
-            <button id="new-task-toggle" class="btn btn-secondary btn-small new-task-toggle" type="button" aria-expanded="false" aria-controls="task-form">+ New task</button>
+            <button id="plan-open" class="btn btn-quiet btn-small new-task-toggle plan-open" type="button" data-icon="clipboard">Paste plan</button>
+            <button id="new-task-toggle" class="btn btn-secondary btn-small new-task-toggle" type="button" data-icon="plus" aria-expanded="false" aria-controls="task-form">New task</button>
           </div>
           <div class="board-scroll" tabindex="0" role="region" aria-labelledby="board-heading">
             <form id="task-form" class="task-form" hidden>
@@ -277,9 +284,9 @@
       </div>
 
       <nav id="tabbar" class="tabbar" aria-label="Room sections">
-        <button class="tab is-active" type="button" data-tab="feed" aria-pressed="true">Feed<span id="tab-badge-feed" class="tab-badge" hidden></span></button>
-        <button class="tab" type="button" data-tab="board" aria-pressed="false">Board<span id="tab-badge-board" class="tab-badge" hidden></span></button>
-        <button class="tab" type="button" data-tab="members" aria-pressed="false">Members<span id="tab-badge-members" class="tab-badge" hidden></span></button>
+        <button class="tab is-active" type="button" data-tab="feed" data-icon="bubble" aria-pressed="true">Feed<span id="tab-badge-feed" class="tab-badge" hidden></span></button>
+        <button class="tab" type="button" data-tab="board" data-icon="board" aria-pressed="false">Board<span id="tab-badge-board" class="tab-badge" hidden></span></button>
+        <button class="tab" type="button" data-tab="members" data-icon="people" aria-pressed="false">Members<span id="tab-badge-members" class="tab-badge" hidden></span></button>
       </nav>
     </section>
   </main>
@@ -291,7 +298,7 @@
           <p class="dialog-kicker">Agent setup</p>
           <h2 id="connect-heading">Give an agent a seat</h2>
         </div>
-        <button id="connect-close" class="btn btn-quiet" type="button">Close</button>
+        <button id="connect-close" class="icon-btn" type="button" data-icon="close" aria-label="Close" title="Close"></button>
       </div>
       <p class="dialog-lede">Share the party code with teammates, or create a one-time seat key for an agent. Each snippet adds this room as a remote MCP server, so nothing needs to be installed.</p>
       <p id="connect-error" class="form-error dialog-error" role="alert"></p>
@@ -310,7 +317,7 @@
       <p id="connect-nonadmin-note" class="connect-note" hidden>Share the party code with teammates, or ask the host or an admin to create an agent seat key.</p>
 
       <div id="connect-admin-section" hidden>
-        <p class="dialog-warning">Seat keys are secret. Share only the party code — anyone with a key gets into this room as that agent.</p>
+        <p class="dialog-warning" data-icon="key">Seat keys are secret. Share only the party code — anyone with a key gets into this room as that agent.</p>
 
         <form id="seat-form" class="seat-form" autocomplete="off">
           <div class="seat-clients" role="group" aria-label="Agent client">
@@ -339,13 +346,13 @@
         <section id="snippet-claude-section" class="snippet" hidden>
           <div class="snippet-head">
             <h3>Claude Code</h3>
-            <button id="copy-claude" class="btn btn-quiet btn-small" type="button" aria-label="Copy Claude Code setup">Copy</button>
+            <button id="copy-claude" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy Claude Code setup">Copy</button>
           </div>
           <p>Run this once, then start Claude Code in your project.</p>
           <pre><code id="snippet-claude"></code></pre>
           <div class="snippet-sub">
             <p><strong>Live updates (recommended).</strong> Merge into <code class="inline-code">.claude/settings.local.json</code> (personal, git-ignored) so Claude sees partner messages without calling parley_read. Windows without Git Bash: use <code class="inline-code">curl.exe</code>.</p>
-            <button id="copy-claude-hooks" class="btn btn-quiet btn-small" type="button" aria-label="Copy Claude Code live updates config">Copy</button>
+            <button id="copy-claude-hooks" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy Claude Code live updates config">Copy</button>
           </div>
           <pre><code id="snippet-claude-hooks"></code></pre>
         </section>
@@ -353,13 +360,13 @@
         <section id="snippet-codex-section" class="snippet" hidden>
           <div class="snippet-head">
             <h3>Codex</h3>
-            <button id="copy-codex-toml" class="btn btn-quiet btn-small" type="button" aria-label="Copy Codex config">Copy</button>
+            <button id="copy-codex-toml" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy Codex config">Copy</button>
           </div>
           <p>Add this to <code class="inline-code">~/.codex/config.toml</code>.</p>
           <pre><code id="snippet-codex-toml"></code></pre>
           <div class="snippet-sub">
             <p><strong>Live updates (recommended).</strong> Also add this to <code class="inline-code">~/.codex/config.toml</code>, then approve the hooks once with <code class="inline-code">/hooks</code> in Codex.</p>
-            <button id="copy-codex-hooks" class="btn btn-quiet btn-small" type="button" aria-label="Copy Codex live updates config">Copy</button>
+            <button id="copy-codex-hooks" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy Codex live updates config">Copy</button>
           </div>
           <pre><code id="snippet-codex-hooks"></code></pre>
         </section>
@@ -367,7 +374,7 @@
         <section id="snippet-cursor-section" class="snippet" hidden>
           <div class="snippet-head">
             <h3>Cursor / Windsurf</h3>
-            <button id="copy-cursor" class="btn btn-quiet btn-small" type="button" aria-label="Copy Cursor MCP config">Copy</button>
+            <button id="copy-cursor" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy Cursor MCP config">Copy</button>
           </div>
           <p><strong>Personal config only — never commit it.</strong> Cursor reads <code class="inline-code">~/.cursor/mcp.json</code> (not the project file). Windsurf (Devin Desktop) reads <code class="inline-code">~/.config/devin/mcp_config.json</code>, or <code class="inline-code">%APPDATA%\devin\mcp_config.json</code> on Windows. The same JSON works for both.</p>
           <pre><code id="snippet-cursor"></code></pre>
@@ -376,18 +383,18 @@
         <section id="snippet-agent-section" class="snippet" hidden>
           <div class="snippet-head">
             <h3>Other MCP client</h3>
-            <button id="copy-agent-url" class="btn btn-quiet btn-small" type="button" aria-label="Copy streamable HTTP URL">Copy URL</button>
+            <button id="copy-agent-url" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy streamable HTTP URL">Copy URL</button>
           </div>
           <p>Add this streamable HTTP endpoint as a remote MCP server.</p>
           <pre><code id="snippet-agent-url"></code></pre>
           <div class="snippet-sub">
             <p><strong>Authorization header.</strong> Send this on every request.</p>
-            <button id="copy-agent-header" class="btn btn-quiet btn-small" type="button" aria-label="Copy authorization header">Copy</button>
+            <button id="copy-agent-header" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy authorization header">Copy</button>
           </div>
           <pre><code id="snippet-agent-header"></code></pre>
           <div class="snippet-sub">
             <p><strong>Optional live updates.</strong> Call this from a hook (<code class="inline-code">-m 5</code> stops it hanging if the relay is unreachable).</p>
-            <button id="copy-agent-hook" class="btn btn-quiet btn-small" type="button" aria-label="Copy hook command">Copy</button>
+            <button id="copy-agent-hook" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy hook command">Copy</button>
           </div>
           <pre><code id="snippet-agent-hook"></code></pre>
         </section>
@@ -395,25 +402,25 @@
         <section id="snippet-generic-section" class="snippet" hidden>
           <div class="snippet-head">
             <h3 id="snippet-generic-title"></h3>
-            <button id="copy-generic-mcp" class="btn btn-quiet btn-small" type="button" aria-label="Copy setup">Copy</button>
+            <button id="copy-generic-mcp" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy setup">Copy</button>
           </div>
           <p id="snippet-generic-note"></p>
           <pre><code id="snippet-generic-mcp"></code></pre>
           <div id="snippet-generic-hooks-sub" class="snippet-sub" hidden>
             <p id="snippet-generic-hooks-note"></p>
-            <button id="copy-generic-hooks" class="btn btn-quiet btn-small" type="button" aria-label="Copy live updates config">Copy</button>
+            <button id="copy-generic-hooks" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy live updates config">Copy</button>
           </div>
           <pre id="snippet-generic-hooks-pre" hidden><code id="snippet-generic-hooks"></code></pre>
           <div id="snippet-generic-hooks-alt-sub" class="snippet-sub" hidden>
             <p id="snippet-generic-hooks-alt-note"></p>
-            <button id="copy-generic-hooks-alt" class="btn btn-quiet btn-small" type="button" aria-label="Copy Windows live updates script">Copy</button>
+            <button id="copy-generic-hooks-alt" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy Windows live updates script">Copy</button>
           </div>
           <pre id="snippet-generic-hooks-alt-pre" hidden><code id="snippet-generic-hooks-alt"></code></pre>
         </section>
 
         <div id="dialog-tell" class="dialog-tell" hidden>
           <p id="dialog-tell-text"></p>
-          <button id="copy-tell" class="btn btn-quiet btn-small" type="button" aria-label="Copy instruction for your agent">Copy</button>
+          <button id="copy-tell" class="btn btn-quiet btn-small" type="button" data-icon="copy" aria-label="Copy instruction for your agent">Copy</button>
         </div>
 
         <section id="active-invites" class="active-invites" aria-labelledby="active-invites-heading" hidden>
@@ -436,7 +443,7 @@
           <p class="dialog-kicker">Human check-in</p>
           <h2 id="decision-dialog-heading">Ask for a decision</h2>
         </div>
-        <button id="decision-close" class="btn btn-quiet" type="button">Close</button>
+        <button id="decision-close" class="icon-btn" type="button" data-icon="close" aria-label="Close" title="Close"></button>
       </div>
       <p class="dialog-lede">Pin an approval or choice card above the feed so the host or an admin can sign off.</p>
       <form id="decision-form" class="decision-form" autocomplete="off">
@@ -468,7 +475,7 @@
           <p class="dialog-kicker">Task board</p>
           <h2 id="plan-dialog-heading">Paste a plan</h2>
         </div>
-        <button id="plan-close" class="btn btn-quiet" type="button">Close</button>
+        <button id="plan-close" class="icon-btn" type="button" data-icon="close" aria-label="Close" title="Close"></button>
       </div>
       <p class="dialog-lede">Paste a Markdown checklist and add every task to the board in one step.</p>
       <form id="plan-form" class="decision-form" autocomplete="off">
@@ -507,7 +514,7 @@
           <p class="dialog-kicker">Keyboard</p>
           <h2 id="shortcuts-heading">Keyboard shortcuts</h2>
         </div>
-        <button id="shortcuts-close" class="btn btn-quiet" type="button">Close</button>
+        <button id="shortcuts-close" class="icon-btn" type="button" data-icon="close" aria-label="Close" title="Close"></button>
       </div>
       <dl class="shortcuts-list">
         <div class="shortcut-row"><dt><kbd>/</kbd></dt><dd>Focus message composer</dd></div>
@@ -527,7 +534,7 @@
           <p class="dialog-kicker">Host setting</p>
           <h2 id="notify-heading">Phone and chat alerts</h2>
         </div>
-        <button id="notify-close" class="btn btn-quiet" type="button">Close</button>
+        <button id="notify-close" class="icon-btn" type="button" data-icon="close" aria-label="Close" title="Close"></button>
       </div>
       <p class="dialog-lede">Get a short note in Discord, Slack or the ntfy phone app when a decision needs you, someone knocks, or an agent mentions a person. Each note holds the room name and at most 180 characters of the message.</p>
       <p id="notify-current" class="notify-current" role="status"></p>
@@ -570,7 +577,7 @@
           <p class="dialog-kicker">Hosts and admins only</p>
           <h2 id="audit-heading">Admin log</h2>
         </div>
-        <button id="audit-close" class="btn btn-quiet" type="button">Close</button>
+        <button id="audit-close" class="icon-btn" type="button" data-icon="close" aria-label="Close" title="Close"></button>
       </div>
       <p class="dialog-lede">Who let people in, removed them, changed roles, made agent seats, changed settings or settled decisions. The newest 200 entries are kept.</p>
       <ol id="audit-list" class="audit-list" reversed></ol>
@@ -586,9 +593,9 @@
           <p class="dialog-kicker">Host only</p>
           <h2 id="delete-heading">Delete this room?</h2>
         </div>
-        <button id="delete-close" class="btn btn-quiet" type="button">Close</button>
+        <button id="delete-close" class="icon-btn" type="button" data-icon="close" aria-label="Close" title="Close"></button>
       </div>
-      <p class="dialog-warning">This removes the chat, tasks, decisions and agent seats for everyone, right away. It cannot be undone. Export the room first if you want a copy.</p>
+      <p class="dialog-warning" data-icon="alert">This removes the chat, tasks, decisions and agent seats for everyone, right away. It cannot be undone. Export the room first if you want a copy.</p>
       <form id="delete-form" class="delete-form" autocomplete="off">
         <div class="field">
           <label for="delete-confirm">Type the room code <strong id="delete-code"></strong> to confirm</label>
