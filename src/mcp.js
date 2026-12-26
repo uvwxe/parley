@@ -43,6 +43,7 @@ const FRIENDLY_ERRORS = {
   description_too_long: 'A task description is too long: at most 4000 characters.',
   invalid_description: 'A task description must be text.',
   invalid_claim: 'claim must be true or false.',
+  task_done: 'That task is already done. Reopen it first if there is more to do.',
   invalid_note: 'The note must be text.',
   note_too_long: 'The note is too long: at most 4000 characters.',
   invalid_files: 'Files must be a list of repo-relative paths.',
@@ -187,6 +188,13 @@ function latestNotePreview(task) {
   return singleLine.length > NOTE_PREVIEW ? `${singleLine.slice(0, NOTE_PREVIEW)}…` : singleLine;
 }
 
+// A task's description under its line, so agents see what the task asks for, not just its title.
+function taskDescription(task, max) {
+  const text = typeof task?.description === 'string' ? task.description.trim() : '';
+  if (!text) return '';
+  return `\n    | ${indentContinuations(text.length > max ? `${text.slice(0, max)}…` : text)}`;
+}
+
 function formatTask(task, members) {
   if (!task) return 'Task updated.';
   const owner = task.owner
@@ -289,7 +297,9 @@ function formatSnapshot(snapshot, selfId) {
 
   lines.push('', `Tasks (${tasks.length}):`);
   if (!tasks.length) lines.push('none');
-  for (const task of tasks) lines.push(`- ${formatTask(task, members)}`);
+  for (const task of tasks) {
+    lines.push(`- ${formatTask(task, members)}${task.status === 'done' ? '' : taskDescription(task, 300)}`);
+  }
 
   if (decisions.length) {
     lines.push('', `Decisions (${decisions.length}):`);
@@ -443,7 +453,7 @@ class Bridge {
     }
   }
 
-  async request(method, pathname, { body, auth = true } = {}) {
+  async request(method, pathname, { body, auth = true, signal } = {}) {
     const headers = { accept: 'application/json' };
     if (body !== undefined) headers['content-type'] = 'application/json';
     if (auth && this.token) headers.authorization = `Bearer ${this.token}`;
@@ -454,8 +464,10 @@ class Bridge {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
+        ...(signal ? { signal } : {}),
       });
     } catch (error) {
+      if (signal?.aborted) throw new Error('The read was cancelled; nothing was marked as read.');
       throw new Error(`Cannot reach the Parley relay at ${this.url}: ${error?.message ?? error}`);
     }
 
@@ -677,6 +689,7 @@ class Bridge {
     taskLine('done', 'done', (x) => `#${x.id} ${oneLine(x.title)} (${oneLine(x.owner)}${x.branch ? `, branch ${oneLine(x.branch)}` : ''})`);
     taskLine('reopened', 'reopened', (x) => `#${x.id} ${oneLine(x.title)}`);
     taskLine('blocked', 'blocked', (x) => `#${x.id} ${oneLine(x.title)} (${oneLine(x.owner)})`);
+    taskLine('released (open again)', 'released', (x) => `#${x.id} ${oneLine(x.title)} (from ${oneLine(x.from)}${x.auto ? ', inactive' : ''})`);
     const dec = d.decisions ?? {};
     if (dec.opened?.length) lines.push(`Decisions opened: ${dec.opened.map((x) => `#${x.id} ${oneLine(x.question)}`).join('; ')}${more(dec, 'opened')}`);
     if (dec.resolved?.length) lines.push(`Decisions resolved: ${dec.resolved.map((x) => `#${x.id} ${oneLine(x.question)} → ${oneLine(x.choice)}`).join('; ')}${more(dec, 'resolved')}`);
@@ -712,15 +725,30 @@ class Bridge {
     return this.withUnread(target ? `Sent (mentioning ${String(to).trim()}; visible to everyone).` : 'Message sent.');
   }
 
-  async read({ wait_seconds } = {}) {
+  async read({ wait_seconds } = {}, { signal } = {}) {
     const snapshot = await this.snapshot();
     const members = snapshot.members ?? [];
     const wait = Math.min(25, Math.max(0, Math.trunc(Number(wait_seconds) || 0)));
     const query = `since=${this.cursor}&ack=1${wait ? `&wait=${wait}` : ''}`;
+    const before = this.cursor;
     const data = await this.request(
       'GET',
       `/api/rooms/${encodeURIComponent(this.roomCode)}/events?${query}`,
+      { signal },
     );
+    if (signal?.aborted) {
+      // The call was cancelled after the relay answered: the model will never see these events,
+      // so keep the cursor and pull the relay's read mark back to it.
+      try {
+        await this.request(
+          'GET',
+          `/api/rooms/${encodeURIComponent(this.roomCode)}/events?since=${data.lastSeq ?? before}&readSeq=${before}`,
+        );
+      } catch {
+        // The in-memory cursor is unchanged, so the next read re-delivers anyway.
+      }
+      throw new Error('The read was cancelled; nothing was marked as read.');
+    }
     const events = data.events ?? [];
     if (!events.length) {
       if (Number.isFinite(data.lastSeq) && data.lastSeq > this.cursor) this.cursor = data.lastSeq;
@@ -866,7 +894,9 @@ class Bridge {
         // Fall back to showing the owner id.
       }
     }
-    const text = wrapUntrusted(formatTask(data.task, members));
+    // On a claim the agent is about to do the work, so it gets the whole description.
+    const description = action === 'claim' ? taskDescription(data.task, 2000) : '';
+    const text = wrapUntrusted(`${formatTask(data.task, members)}${description}`);
     const warning = formatTaskConflicts(data.conflicts);
     return this.withUnread(warning ? `${text}\n${warning}` : text);
   }
@@ -1016,9 +1046,10 @@ function toolResult(text) {
 }
 
 function toolHandler(bridge, method) {
-  return async (args) => {
+  return async (args, extra) => {
     try {
-      return toolResult(await bridge[method](args ?? {}));
+      // extra.signal fires when the client cancels the call; parley_read uses it.
+      return toolResult(await bridge[method](args ?? {}, extra ?? {}));
     } catch (error) {
       return {
         content: [{ type: 'text', text: error?.message ?? String(error) }],

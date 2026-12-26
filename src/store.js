@@ -620,6 +620,9 @@ export class Store {
     // Called with (room, event) after every event; alerts hook in here.
     this.listeners = new Set();
     this.deleteListeners = new Set();
+    // Time the relay was down is not time a member was away: inactivity counts from start-up.
+    this.startedAt = Date.now();
+    this.saveFailures = 0;
     this.memberRemovedListeners = new Set();
     this.load();
   }
@@ -834,8 +837,20 @@ export class Store {
         this.backupDue = false;
         this.lastBackupMs = Date.now();
       }
+      this.saveFailures = 0;
     } catch (error) {
       console.error(`parley: cannot save rooms: ${error.message}`);
+      // Nothing else may change for a while, so try again on our own: after 1 s, then doubling
+      // up to a minute, until a write succeeds.
+      this.saveFailures += 1;
+      if (!this.timer && !this.closed) {
+        const delay = Math.min(60_000, 1000 * 2 ** (this.saveFailures - 1));
+        this.timer = setTimeout(() => {
+          this.timer = null;
+          this.write();
+        }, delay);
+        this.timer.unref?.();
+      }
     } finally {
       this.lastWriteMs = Date.now() - started;
     }
@@ -885,6 +900,11 @@ export class Store {
 
   close() {
     this.flush();
+    this.closed = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
   }
 
   sweepInactive(nowMs = Date.now()) {
@@ -917,7 +937,7 @@ export class Store {
     for (const room of this.rooms.values()) {
       for (const member of room.members) {
         if (member.state !== 'admitted') continue;
-        const seen = Date.parse(member.lastSeen);
+        const seen = this.seenAt(member);
         if (!Number.isFinite(seen) || nowMs - seen <= releaseMs) continue;
         for (const task of room.tasks) {
           if (task.owner !== member.id || task.status !== 'claimed') continue;
@@ -950,10 +970,17 @@ export class Store {
     return released;
   }
 
+  // When a member was last seen, for inactivity: never earlier than this relay's start-up, so a
+  // relay that was off for hours does not treat everyone as gone the moment it comes back.
+  seenAt(member) {
+    const seen = Date.parse(member.lastSeen);
+    return Number.isFinite(seen) ? Math.max(seen, this.startedAt) : seen;
+  }
+
   // Admitted, holding a claimed task or a file claim, and silent for longer than staleMs. Flag only.
   isStale(room, member, nowMs = Date.now()) {
     if (member.state !== 'admitted') return false;
-    const seen = Date.parse(member.lastSeen);
+    const seen = this.seenAt(member);
     if (!Number.isFinite(seen) || nowMs - seen <= this.limits.staleMs) return false;
     const holdsFiles = Array.isArray(member.files) && member.files.length > 0;
     return (
@@ -1247,7 +1274,7 @@ export class Store {
       since: from,
       lastSeq: room.seq,
       messages: { total: 0, byAuthor: [] },
-      tasks: { created: [], claimed: [], done: [], reopened: [], blocked: [] },
+      tasks: { created: [], claimed: [], done: [], reopened: [], blocked: [], released: [] },
       decisions: { opened: [], resolved: [], cancelled: [] },
       members: { joined: [], left: [] },
       mentionsOfYou: 0,
@@ -1292,6 +1319,11 @@ export class Store {
           push('tasks', 'done', { id: t.id, title: t.title, owner, branch: t.branch ?? null });
         } else if (event.action === 'reopened') push('tasks', 'reopened', { id: t.id, title: t.title });
         else if (event.action === 'blocked') push('tasks', 'blocked', { id: t.id, title: t.title, owner });
+        else if (event.action === 'released') {
+          // A released task is open again and may be yours to pick up.
+          const from = event.auto?.member ? nameOf(event.auto.member) : nameOf(event.from);
+          push('tasks', 'released', { id: t.id, title: t.title, from, ...(event.auto ? { auto: true } : {}) });
+        }
       } else if (event.type === 'decision' && event.decision) {
         const d = event.decision;
         if (event.action === 'opened') openedDecisions.push({ id: d.id, question: d.question });
@@ -1533,7 +1565,9 @@ export class Store {
 
   // Finished or released tasks take their files (matched by key) out of the former owner's claims.
   removeTaskClaims(room, member, task, actorId) {
-    const keys = new Set(task.files.map(fileKey));
+    // Files another task this member still holds also lists stay claimed.
+    const stillNeeded = this.heldTaskFileKeys(room, member, task);
+    const keys = new Set(task.files.map(fileKey).filter((key) => !stillNeeded.has(key)));
     const current = Array.isArray(member.files) ? member.files : [];
     const removed = current.filter((file) => keys.has(fileKey(file)));
     if (!removed.length) return;
@@ -1543,8 +1577,20 @@ export class Store {
   }
 
   // An edited task file list moves the owner's claims with it: dropped files released, new ones claimed.
+  // Keys of the files listed by the tasks a member holds (claimed or blocked), except `skip`.
+  heldTaskFileKeys(room, member, skip) {
+    const keys = new Set();
+    for (const other of room.tasks) {
+      if (other === skip || other.owner !== member.id) continue;
+      if (other.status !== 'claimed' && other.status !== 'blocked') continue;
+      for (const file of Array.isArray(other.files) ? other.files : []) keys.add(fileKey(file));
+    }
+    return keys;
+  }
+
   syncTaskClaims(room, member, task, beforeFiles, actorId) {
-    const beforeKeys = new Set(beforeFiles.map(fileKey));
+    const stillNeeded = this.heldTaskFileKeys(room, member, task);
+    const beforeKeys = new Set(beforeFiles.map(fileKey).filter((key) => !stillNeeded.has(key)));
     const afterKeys = new Set(task.files.map(fileKey));
     const removed = member.files.filter(
       (file) => beforeKeys.has(fileKey(file)) && !afterKeys.has(fileKey(file)),
@@ -2389,6 +2435,7 @@ export class Store {
       nextStatus = 'done';
       eventAction = 'done';
     } else if (action === 'block') {
+      if (task.status === 'done') throw new ApiError(409, 'task_done');
       if (task.owner && task.owner !== member.id) {
         throw new ApiError(403, 'not_owner');
       }
@@ -2478,6 +2525,11 @@ export class Store {
     });
 
     if (action === 'claim') {
+      // Taking over a blocked task from someone else also takes its files off their claims.
+      if (formerOwner && formerOwner !== member.id) {
+        const former = room.members.find((candidate) => candidate.id === formerOwner);
+        if (former) this.removeTaskClaims(room, former, task, member.id);
+      }
       this.addTaskClaims(room, member, task, member.id);
     } else if (
       files !== undefined &&

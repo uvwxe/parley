@@ -9,6 +9,8 @@ import { formatEvent } from '../src/mcp.js';
 function makeStore(t, limits = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-release-'));
   const store = createStore({ dataFile: path.join(dir, 'rooms.json'), limits });
+  // These tests age lastSeen by hand, as if the relay had been running all along.
+  store.startedAt = 0;
   t.after(() => {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

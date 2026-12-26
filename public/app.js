@@ -214,6 +214,7 @@ function renderNoteParts(container, parts) {
 }
 
 const state = {
+  resolvedDecisionsOpen: false,
   session: 0,
   inRoom: false,
   active: false,
@@ -2485,6 +2486,21 @@ function renderDecisions() {
     }
   }
 
+  // The 30-second refresh re-renders this bar: keep the Resolved list open if it was, and put
+  // focus back on the same control (its summary or a decision button) instead of losing it.
+  const previousResolved = decisionsBar.querySelector("details.decisions-resolved");
+  if (previousResolved) state.resolvedDecisionsOpen = previousResolved.open;
+  let focusSelector = null;
+  if (focusId === null && active && decisionsBar.contains(active)) {
+    if (active.matches("details.decisions-resolved > summary")) {
+      focusSelector = "details.decisions-resolved > summary";
+    } else if (active.dataset.cancelDecision !== undefined) {
+      focusSelector = `[data-cancel-decision="${CSS.escape(active.dataset.cancelDecision)}"]`;
+    } else if (active.dataset.decisionId !== undefined && active.dataset.decisionChoice !== undefined) {
+      focusSelector = `[data-decision-id="${CSS.escape(active.dataset.decisionId)}"][data-decision-choice="${CSS.escape(active.dataset.decisionChoice)}"]`;
+    }
+  }
+
   const openDecisions = [...state.decisions.values()]
     .filter((d) => d && d.status === "open")
     .sort((a, b) => Number(a.id) - Number(b.id));
@@ -2580,6 +2596,10 @@ function renderDecisions() {
 
   if (closedDecisions.length) {
     const details = el("details", "decisions-resolved");
+    details.open = Boolean(state.resolvedDecisionsOpen);
+    details.addEventListener("toggle", () => {
+      state.resolvedDecisionsOpen = details.open;
+    });
     details.append(el("summary", null, `Resolved (${closedDecisions.length})`));
     const ul = document.createElement("ul");
     for (const decision of closedDecisions) {
@@ -2603,6 +2623,10 @@ function renderDecisions() {
   }
   decisionsBar.append(fragment);
 
+  if (focusSelector) {
+    const target = decisionsBar.querySelector(focusSelector);
+    if (target) target.focus({ preventScroll: true });
+  }
   if (focusId !== null) {
     const input = findDecisionNoteInput(focusId);
     if (input) {
@@ -3761,6 +3785,7 @@ function renderCatchup(digest) {
   const created = arr(tasks.created);
   const reopened = arr(tasks.reopened);
   const blocked = arr(tasks.blocked);
+  const released = arr(tasks.released);
   const opened = arr(decisions.opened);
   const resolved = arr(decisions.resolved);
   const cancelled = arr(decisions.cancelled);
@@ -3804,6 +3829,13 @@ function renderCatchup(digest) {
       "Blocked",
       blocked.map((t) => catchupTaskLine(t, [t.owner])),
       tmore.blocked,
+    ),
+  );
+  sections.push(
+    catchupSection(
+      "Released, open again",
+      released.map((t) => catchupTaskLine(t, [t.from])),
+      tmore.released,
     ),
   );
   const decisionRows = [];
