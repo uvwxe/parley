@@ -101,7 +101,7 @@ export function parseAllowedHosts(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
   const hosts = value
     .split(',')
-    .map((entry) => entry.trim().toLowerCase().replace(/^\[|\]$/g, ''))
+    .map((entry) => entry.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, ''))
     .filter(Boolean);
   return hosts.length ? hosts : null;
 }
@@ -111,7 +111,8 @@ export const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '::1'];
 function requestHostname(req) {
   const raw = String(req.headers.host ?? '').trim().toLowerCase();
   if (raw.startsWith('[')) return raw.slice(1, raw.indexOf(']') > 0 ? raw.indexOf(']') : undefined);
-  return raw.replace(/:\d*$/, '');
+  // "localhost." is the same name as "localhost" (a fully qualified name ends in a dot).
+  return raw.replace(/:\d*$/, '').replace(/\.$/, '');
 }
 
 export function createServer({ dataFile, limits = {}, trustProxy, allowQueryKey, allowedHosts, alerts = {} } = {}) {
@@ -421,7 +422,9 @@ async function handleApi(req, res, store, url, parts, context) {
         if (!woke.length) break;
       }
     }
-    if (url.searchParams.get('ack') === '1' && room.seq > sinceSeq) {
+    // A caller that hung up (a cancelled tool call) never sees these events: acking them would
+    // skip them for good.
+    if (url.searchParams.get('ack') === '1' && room.seq > sinceSeq && !controller.signal.aborted) {
       // Ack the room cursor, not just the last visible event, so invisible events are skipped too.
       store.markRead(room, member, room.seq);
     }
@@ -1023,16 +1026,22 @@ async function handleStatelessMcp(req, res, context, url, body) {
 
 // Resolve the port at request time: createServer returns before listen().
 // The secret header exempts nothing: it only lets the limiter attribute the call to the real client IP.
+function loopbackHost(address) {
+  const host = String(address.address ?? '');
+  if (!host || host === '0.0.0.0') return '127.0.0.1';
+  if (host === '::') return '[::1]';
+  return net.isIPv6(host) ? `[${host}]` : host;
+}
+
 function loopbackFetch(server, secret, clientIpOf) {
   return (input, init = {}) => {
     const address = server.address();
     if (!address || typeof address !== 'object') {
       return Promise.reject(new Error('Parley relay is not listening.'));
     }
-    const target = String(input).replace(
-      /^http:\/\/127\.0\.0\.1/,
-      `http://127.0.0.1:${address.port}`,
-    );
+    // Talk to the address the relay actually listens on: a relay bound to one interface
+    // (PARLEY_HOST=192.168.1.5 or ::1) does not answer on 127.0.0.1.
+    const target = String(input).replace(/^http:\/\/127\.0\.0\.1/, `http://${loopbackHost(address)}:${address.port}`);
     return fetch(target, {
       ...init,
       headers: { ...init.headers, [INTERNAL_HEADER]: secret, [CLIENT_IP_HEADER]: clientIpOf() },

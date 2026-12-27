@@ -17,6 +17,8 @@ function makeStore(t, limits = {}) {
   });
   const open = (extra = {}) => {
     const store = createStore({ dataFile, limits: { ...limits, ...extra } });
+    // These tests age lastSeen by hand, as if the relay had been running all along.
+    store.startedAt = 0;
     stores.push(store);
     return store;
   };

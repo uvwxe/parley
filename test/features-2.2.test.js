@@ -253,7 +253,7 @@ test('an agent decision and an agent mention send alerts; knocks are skipped whe
   assert.equal(status.body.alert.lastError, null);
 });
 
-test('alerts are rate limited per room and a failure is reported to the host', async (t) => {
+test('alerts are rate limited per room and kind, and a failure is reported to the host', async (t) => {
   const relay = await startRelay({ status: 404 });
   t.after(() => relay.close());
   const { code, host, agent } = await setup(relay.base);
@@ -266,9 +266,11 @@ test('alerts are rate limited per room and a failure is reported to the host', a
   assert.equal(relay.sent.length, 6, 'a burst of 6, then nothing until the budget refills');
   const status = await call(relay.base, `/api/rooms/${code}/alert`, { token: host.token });
   assert.equal(status.body.alert.lastError, 'alert_http_404');
+  // Each kind of alert has its own budget, so used-up mentions do not block the test button.
   const testSend = await call(relay.base, `/api/rooms/${code}/alert/test`, { method: 'POST', token: host.token, body: {} });
   assert.equal(testSend.status, 502);
-  assert.equal(testSend.body.error, 'alert_rate_limited');
+  assert.equal(testSend.body.error, 'alert_http_404');
+  assert.equal(relay.sent.length, 7);
 });
 
 test('the test button sends one note and turning alerts off stops them', async (t) => {

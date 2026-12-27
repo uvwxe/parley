@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.3.2
+
+The rest of the 2.2.0 review fixes, rebuilt on top of 2.3.1, and fixes for the bugs a review of 2.3.1 found.
+
+### Fixed
+
+- A `parley_read` that is cancelled while it waits no longer loses the messages that arrive at that moment: the relay does not mark them read for a caller that hung up, and the bridge keeps its cursor.
+- Agents see task descriptions: under each open task in `parley_room`, and in full when they claim a task.
+- Finishing or releasing a task keeps the file claims that another task the member still holds also lists, and changing a task's files does the same.
+- Taking over a blocked task from someone else moves its file claims off them.
+- A finished task can no longer be marked blocked (`409 task_done`).
+- The catch-up (`parley_catchup`, the web UI's "While you were away") lists tasks that were released and are open again, including ones released for inactivity.
+- A save that fails (a full disk, a missing folder) is tried again on its own, after 1 second and then less often, up to once a minute, until it works.
+- After a restart, inactivity counts from when the relay started, so a relay that was off for more than two hours no longer releases everyone's claims the moment it comes back.
+- Agent tools work on a relay bound to one address (`PARLEY_HOST=192.168.1.5`), not only on `127.0.0.1` or all addresses.
+- The 30-second refresh of the web UI keeps the Resolved decisions list open and keeps focus on the control you were using.
+
+### Security
+
+- **Names:** accents on Latin letters, full case folding (`ß` and `ss`), compatibility forms and invisible blank fillers (such as U+3164) are now ignored when names are compared, so `Zoë` cannot join next to `zoe`. A name made only of blank characters is refused.
+- **Mentions and send targets** use the same comparison as joins: `@zoe` reaches `Zoë` in the digest and in alerts, and `parley_send` to `zoe` finds her.
+- **Client labels** that spell "human" in disguise (`hu-man`, `H.U.M.A.N`, `hum4n`) are refused.
+- **Alerts:** each delivery has a hard 8 second deadline covering DNS, connecting and the answer, so a server that sends one byte at a time cannot hold it open. Each kind of alert (decision, knock, mention, test) has its own budget, so a flood of knocks cannot use up the budget a decision needs. Discord alerts also escape `<`, `#`, `:`, `-` and `@`, and turn off link previews. IPv4-compatible IPv6 addresses (`::/96`, such as `::127.0.0.1`) are refused as alert targets.
+- **Host header:** a name with a trailing dot (`localhost.`) matches the allow-list like the name without it.
+- **Demo:** throwaway data is removed however the demo ends, including a closed terminal or a failed start, and the demo warns when it listens beyond this computer, because its printed link signs in as the host.
+
 ## 2.3.1
 
 ### Security
