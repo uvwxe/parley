@@ -278,7 +278,11 @@ test('the demo warns when it listens beyond this computer', async () => {
       killWhen: /Demo room \w+ is ready/,
     });
     assert.match(result.stderr, /Warning: the demo is listening on 0\.0\.0\.0/);
-    assert.deepEqual(fs.readdirSync(tmp).filter((name) => name.startsWith('parley-demo-')), []);
+    // On Windows, killing a child process ends it without running its signal handlers, so the
+    // clean-up can only be checked elsewhere (a real Ctrl+C there does run them).
+    if (process.platform !== 'win32') {
+      assert.deepEqual(fs.readdirSync(tmp).filter((name) => name.startsWith('parley-demo-')), []);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
