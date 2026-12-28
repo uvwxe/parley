@@ -1306,7 +1306,12 @@ export class Store {
       }
     };
 
+    // Where each task ended up, so a task claimed and then released while you were away is
+    // listed as released, not also as in progress (and the other way round).
+    const lastTaskAction = new Map();
+
     for (const event of this.visibleEvents(member, room.events.filter((e) => e.seq > from))) {
+      if (event.type === 'task' && event.task) lastTaskAction.set(event.task.id, event.action);
       if (event.type === 'message') {
         out.messages.total += 1;
         const entry = authors.get(event.from) ?? { id: event.from, name: nameOf(event.from), count: 0 };
@@ -1348,6 +1353,9 @@ export class Store {
     for (const item of openedDecisions) {
       if (!closedDecisionIds.has(item.id)) push('decisions', 'opened', item);
     }
+    const endedAs = (id, actions) => actions.includes(lastTaskAction.get(id));
+    out.tasks.claimed = out.tasks.claimed.filter((x) => !endedAs(x.id, ['released', 'reopened']));
+    out.tasks.released = out.tasks.released.filter((x) => !endedAs(x.id, ['claimed', 'blocked', 'done']));
     out.messages.byAuthor = [...authors.values()].sort((a, b) => b.count - a.count);
     const authorMore = Math.max(0, out.messages.byAuthor.length - DIGEST_CAP);
     out.messages.byAuthor = out.messages.byAuthor.slice(0, DIGEST_CAP);
