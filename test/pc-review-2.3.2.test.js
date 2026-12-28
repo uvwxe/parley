@@ -3,6 +3,7 @@
 // the ::/96 range, a trailing-dot Host header, and demo cleanup.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -285,5 +286,25 @@ test('the demo warns when it listens beyond this computer', async () => {
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('members saved before name folding can still reconnect when their names now match', () => {
+  const { store, done } = tempStore();
+  try {
+    const created = store.createRoom({ name: 'Old room' });
+    const host = store.join(created.code, { name: 'host', kind: 'human', token: created.ownerKey });
+    const first = store.createInvite(created.code, host.token, { name: 'José', client: 'codex' });
+    const jose = store.join(created.code, { name: 'José', token: first.key });
+    // An older relay let "Jose" in next to "José"; put that member in by hand.
+    const plainToken = 'b'.repeat(64);
+    const room = store.room(created.code);
+    room.members.push({ ...room.members.find((m) => m.name === 'José'), id: 'legacy1', name: 'Jose', tokenHash: crypto.createHash('sha256').update(plainToken).digest('hex') });
+    const back = store.join(created.code, { name: 'Jose', token: plainToken });
+    assert.equal(back.member.id, 'legacy1');
+    const again = store.join(created.code, { name: 'José', token: jose.token });
+    assert.equal(again.member.name, 'José');
+  } finally {
+    done();
   }
 });

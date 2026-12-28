@@ -1136,7 +1136,11 @@ export class Store {
     room.members = room.members.filter(
       (member) => member.state !== 'pending' || Date.parse(member.joinedAt) > cutoff,
     );
-    let existing = room.members.find((member) => nameKey(member.name) === lower);
+    // Rooms saved before names were folded can hold two members whose names now share a key
+    // ("José" and "Jose"): the one whose key matches is the one reconnecting.
+    const sameName = room.members.filter((member) => nameKey(member.name) === lower);
+    let existing =
+      (suppliedToken && sameName.find((member) => hashMatches(member.tokenHash, hash))) || sameName[0];
 
     if (existing && suppliedToken && hashMatches(existing.tokenHash, hash)) {
       existing.lastSeen = now();
