@@ -3472,6 +3472,10 @@ function applyEvent(event, render) {
       seatHint.textContent = seatReadyHint();
     }
   } else if (event.type === "leave" && event.member && event.member.id) {
+    // Their join may have aged out of the history: keep the name for the messages they left behind.
+    if (!event.adminOnly && !state.people.has(event.member.id)) {
+      state.people.set(event.member.id, { ...event.member });
+    }
     state.members.delete(event.member.id);
     state.knocks.delete(event.member.id);
   } else if (event.type === "status" && event.from !== null && event.from !== undefined) {

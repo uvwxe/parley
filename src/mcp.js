@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -20,6 +20,15 @@ const PENDING_MESSAGE =
   'You are pending approval: a human in the room must admit you in the Parley web UI. Ask your human to get you admitted (or to send you an agent invite key), then retry. Do not try to work around this.';
 const MAX_READ_CHARS = 40000;
 const NOTE_PREVIEW = 200;
+// parley_room stays under about MAX_READ_CHARS in total: each section has its own budget, so a
+// full board cannot push the members, the decisions or the recent events out of the snapshot.
+const ROOM_BUDGET = { members: 9000, conflicts: 3000, tasks: 15000, decisions: 5000, events: 7000 };
+const TASK_PREVIEW = 300;
+const DONE_TASKS_SHOWN = 10;
+// The session cache is shared by every stdio bridge on the machine.
+const LOCK_TRIES = 60;
+const LOCK_WAIT_MS = 25;
+const LOCK_STALE_MS = 10_000;
 
 // Relay validation codes get one plain sentence instead of a bare error slug.
 const FRIENDLY_ERRORS = {
@@ -176,8 +185,42 @@ function memberLabel(member) {
   // Older rooms may hold a free-form client; one that claims "human" is never shown for an agent.
   const raw = oneLine(member.client || '');
   const client = member.kind !== 'human' && /human/i.test(raw) ? '' : raw;
-  if (member.kind === 'human') return `${name} (human${client ? `, ${client}` : ''})`;
-  return `${name} (${client || 'agent'})`;
+  // Said out loud, since someone else may have joined under the same name afterwards.
+  const former = member.former ? ', removed' : '';
+  if (member.kind === 'human') return `${name} (human${client ? `, ${client}` : ''}${former})`;
+  return `${name} (${client || 'agent'}${former})`;
+}
+
+// Everyone the given events may name: current members, members removed since (from the snapshot, or
+// from the `leave` events themselves), and anyone who joined after the snapshot was taken.
+function roster(snapshot, events = []) {
+  const people = new Map();
+  for (const member of [...(snapshot.members ?? []), ...(snapshot.formerMembers ?? [])]) {
+    if (!people.has(member.id)) people.set(member.id, member);
+  }
+  for (const event of events) {
+    const member = event.member;
+    if (!member?.id || event.adminOnly || (event.type !== 'join' && event.type !== 'leave')) continue;
+    if (event.type === 'leave') people.set(member.id, { ...member, former: true });
+    else if (!people.has(member.id)) people.set(member.id, member);
+  }
+  return [...people.values()];
+}
+
+const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '')}…` : text);
+
+// Keeps lines in order until the budget is used up, then says how many were left out.
+function fitLines(lines, max, more) {
+  const kept = [];
+  let used = 0;
+  for (const line of lines) {
+    const text = clip(line, max - 1);
+    if (used + text.length + 1 > max) break;
+    kept.push(text);
+    used += text.length + 1;
+  }
+  const omitted = lines.length - kept.length;
+  return omitted ? [...kept, more(omitted)] : kept;
 }
 
 function latestNotePreview(task) {
@@ -244,6 +287,13 @@ function formatDecision(decision, members) {
   return `#${oneLine(decision.id)} [${oneLine(decision.status)}] ${oneLine(decision.question)}${tail}${by}${decisionNote(decision)}`;
 }
 
+// Files of a claimed task that did not fit under the per-member cap, so nobody is warned about them.
+function formatUnclaimed(files) {
+  if (!Array.isArray(files) || !files.length) return '';
+  const one = files.length === 1;
+  return `WARNING — you are at the limit of 20 file claims, so ${files.length} file${one ? '' : 's'} of this task ${one ? 'is' : 'are'} NOT claimed for you:\n${wrapUntrusted(files.map(oneLine).join('\n'))}\nRelease files you are not editing, then claim ${one ? 'it' : 'these'} with parley_files.`;
+}
+
 function formatTaskConflicts(conflicts) {
   if (!Array.isArray(conflicts) || !conflicts.length) return '';
   const lines = conflicts.map((conflict) => {
@@ -255,9 +305,69 @@ function formatTaskConflicts(conflicts) {
   return `WARNING — files of this task are claimed by:\n${wrapUntrusted(lines.join('\n'))}`;
 }
 
+const TASK_STATUS_RANK = { claimed: 0, blocked: 1, open: 2 };
+const TASK_PRIORITY_RANK = { urgent: 0, high: 1, normal: 2, low: 3 };
+
+// The board, within its budget. A small board is shown whole. On a large one the tasks that matter
+// most to this agent win (its own, then ones in progress, then by priority), only the latest finished
+// tasks are listed, and descriptions fill whatever room is left. Board order is kept.
+function formatTasks(tasks, members, selfId) {
+  const full = (task) => `- ${formatTask(task, members)}${task.status === 'done' ? '' : taskDescription(task, TASK_PREVIEW)}`;
+  const whole = tasks.map(full);
+  const max = ROOM_BUDGET.tasks;
+  if (whole.reduce((sum, line) => sum + line.length + 1, 0) <= max) return whole;
+
+  const rank = (task) => [
+    task.owner === selfId ? 0 : 1,
+    TASK_STATUS_RANK[task.status] ?? 2,
+    TASK_PRIORITY_RANK[task.priority] ?? 2,
+  ];
+  const live = tasks
+    .filter((task) => task.status !== 'done')
+    .map((task) => ({ task, rank: rank(task) }))
+    .sort((a, b) => a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1] || a.rank[2] - b.rank[2] || a.task.id - b.task.id)
+    .map((entry) => entry.task);
+  const finished = tasks
+    .filter((task) => task.status === 'done')
+    .sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')) || b.id - a.id)
+    .slice(0, DONE_TASKS_SHOWN);
+
+  const lines = new Map();
+  let used = 0;
+  for (const task of [...live, ...finished]) {
+    const line = `- ${formatTask(task, members)}`;
+    if (used + line.length + 1 > max) continue;
+    lines.set(task, line);
+    used += line.length + 1;
+  }
+  let shortened = 0;
+  for (const task of live) {
+    if (!lines.has(task)) continue;
+    const extra = taskDescription(task, TASK_PREVIEW);
+    if (!extra) continue;
+    if (used + extra.length > max) {
+      shortened += 1;
+      continue;
+    }
+    lines.set(task, lines.get(task) + extra);
+    used += extra.length;
+  }
+
+  const out = tasks.filter((task) => lines.has(task)).map((task) => lines.get(task));
+  const liveLeft = live.filter((task) => !lines.has(task)).length;
+  const doneLeft = tasks.length - lines.size - liveLeft;
+  const left = [];
+  if (liveLeft) left.push(`${liveLeft} unfinished`);
+  if (doneLeft) left.push(`${doneLeft} done`);
+  if (left.length) out.push(`(${left.join(' and ')} task${liveLeft + doneLeft === 1 ? '' : 's'} not shown; parley_next picks the best ready one)`);
+  if (shortened) out.push(`(${shortened} description${shortened === 1 ? '' : 's'} left out to save space; claiming a task shows its description)`);
+  return out;
+}
+
 function formatSnapshot(snapshot, selfId) {
   const room = snapshot.room ?? {};
   const members = snapshot.members ?? [];
+  const people = roster(snapshot);
   const tasks = snapshot.tasks ?? [];
   const decisions = snapshot.decisions ?? [];
   const lines = [`Room ${oneLine(room.code)} — ${oneLine(room.name)}`, '', `Members (${members.length}):`];
@@ -266,7 +376,11 @@ function formatSnapshot(snapshot, selfId) {
   if (room.locked) lines.splice(1, 0, 'Room is locked (no new members).');
 
   if (!members.length) lines.push('none');
+  // Paths are compared the way the relay compares them: src/App.js and src/app.js are one file on
+  // macOS and Windows.
   const fileHolders = new Map();
+  const memberLines = [];
+  const shortMemberLines = [];
   for (const member of members) {
     const online = member.online ? 'online' : 'offline';
     const status = member.status ? ` — ${oneLine(member.status)}` : '';
@@ -277,33 +391,51 @@ function formatSnapshot(snapshot, selfId) {
     const you = member.id === selfId ? ' (you)' : '';
     const pending = member.state === 'pending' ? ' [pending approval]' : '';
     const staleTag = member.stale ? ' [stale: holds claims but silent]' : '';
-    lines.push(`- ${memberLabel(member)} ${online}${staleTag}${pending}${status}${filesTag}${you}`);
+    const line = (files) => `- ${memberLabel(member)} ${online}${staleTag}${pending}${status}${files}${you}`;
+    memberLines.push(line(filesTag));
+    shortMemberLines.push(line(memberFiles ? ` [${memberFiles.length} file${memberFiles.length === 1 ? '' : 's'}]` : ''));
 
     if (member.state !== 'pending' && memberFiles) {
-      for (const filePath of new Set(memberFiles.map(String))) {
-        if (!fileHolders.has(filePath)) fileHolders.set(filePath, []);
-        fileHolders.get(filePath).push(member.name);
+      const own = new Map(memberFiles.map((filePath) => [String(filePath).toLowerCase(), String(filePath)]));
+      for (const [key, filePath] of own) {
+        if (!fileHolders.has(key)) fileHolders.set(key, { filePath, names: [] });
+        fileHolders.get(key).names.push(member.name);
       }
     }
   }
+  // Nobody is left out of the list: when the file names make it too long, only their number is shown.
+  const memberChars = memberLines.reduce((sum, line) => sum + line.length + 1, 0);
+  lines.push(...(memberChars > ROOM_BUDGET.members ? shortMemberLines : memberLines));
 
-  const conflicts = [...fileHolders.entries()].filter(([, names]) => names.length >= 2);
+  const conflicts = [...fileHolders.values()].filter(({ names }) => names.length >= 2);
   if (conflicts.length) {
     lines.push('', 'File conflicts:');
-    for (const [filePath, names] of conflicts) {
-      lines.push(`- ${oneLine(filePath)}: ${names.map(oneLine).join(', ')}`);
-    }
+    lines.push(...fitLines(
+      conflicts.map(({ filePath, names }) => `- ${oneLine(filePath)}: ${names.map(oneLine).join(', ')}`),
+      ROOM_BUDGET.conflicts,
+      (n) => `(${n} more conflict${n === 1 ? '' : 's'} not shown)`,
+    ));
   }
 
   lines.push('', `Tasks (${tasks.length}):`);
-  if (!tasks.length) lines.push('none');
-  for (const task of tasks) {
-    lines.push(`- ${formatTask(task, members)}${task.status === 'done' ? '' : taskDescription(task, 300)}`);
-  }
+  lines.push(...(tasks.length ? formatTasks(tasks, people, selfId) : ['none']));
 
   if (decisions.length) {
     lines.push('', `Decisions (${decisions.length}):`);
-    for (const decision of decisions) lines.push(`- ${formatDecision(decision, members)}`);
+    const line = (decision) => `- ${formatDecision(decision, people)}`;
+    const whole = decisions.map(line);
+    if (whole.reduce((sum, text) => sum + text.length + 1, 0) <= ROOM_BUDGET.decisions) {
+      lines.push(...whole);
+    } else {
+      // Open cards first, then the latest answers.
+      const open = decisions.filter((decision) => decision.status === 'open');
+      const closed = decisions.filter((decision) => decision.status !== 'open').reverse();
+      lines.push(...fitLines(
+        [...open, ...closed].map(line),
+        ROOM_BUDGET.decisions,
+        (n) => `(${n} more decision${n === 1 ? '' : 's'} not shown)`,
+      ));
+    }
   }
 
   return lines.join('\n');
@@ -433,7 +565,6 @@ class Bridge {
     this.client = this.defaultClient;
     this.roomCode = null;
     this.cursor = 0;
-    this._sessions = null;
   }
 
   // Appends a one-line unread notice (events from others past the read cursor, which this never advances).
@@ -442,12 +573,18 @@ class Bridge {
   async withUnread(text) {
     try {
       const code = encodeURIComponent(this.roomCode);
-      const data = await this.request('GET', `/api/rooms/${code}/events?since=${this.cursor}`);
-      const others = (data.events ?? []).filter((event) => event.from !== this.memberId);
-      if (!others.length) return text;
-      const decisions = others.filter((event) => event.type === 'decision').length;
+      const data = await this.request('GET', `/api/rooms/${code}/events?since=${this.cursor}&unread=1`);
+      let total = data.unread?.total;
+      let decisions = data.unread?.decisions;
+      if (!Number.isInteger(total)) {
+        // A relay older than 2.3.3 ignores unread=1 and sends the events: count them here.
+        const others = (data.events ?? []).filter((event) => event.from !== this.memberId);
+        total = others.length;
+        decisions = others.filter((event) => event.type === 'decision').length;
+      }
+      if (!total) return text;
       const extra = decisions ? ` (${decisions} decision update${decisions === 1 ? '' : 's'})` : '';
-      return `${text}\n📬 ${others.length} new in the room${extra}. Call parley_read.`;
+      return `${text}\n📬 ${total} new in the room${extra}. Call parley_read.`;
     } catch {
       return text;
     }
@@ -516,19 +653,38 @@ class Bridge {
     return true;
   }
 
+  // Always read from disk: other bridges on this machine share the file, so a copy kept in memory
+  // would write their seats away again.
   async loadSessions() {
-    if (this._sessions) return this._sessions;
-    if (!this.sessionFile) {
-      this._sessions = {};
-      return this._sessions;
-    }
+    if (!this.sessionFile) return {};
     try {
       const parsed = JSON.parse(await readFile(this.sessionFile, 'utf8'));
-      this._sessions = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     } catch {
-      this._sessions = {};
+      return {};
     }
-    return this._sessions;
+  }
+
+  // One writer at a time, across processes: whoever creates the lock file holds it. A lock left by
+  // a crash is taken over after a while. Returns false if it stays busy; the caller goes ahead
+  // anyway, since a lost cache entry is better than an agent that cannot join.
+  async lockSessions(lockFile) {
+    for (let attempt = 0; attempt < LOCK_TRIES; attempt += 1) {
+      try {
+        await (await open(lockFile, 'wx', 0o600)).close();
+        return true;
+      } catch (error) {
+        // Windows answers EPERM while another process is deleting the file.
+        if (error?.code !== 'EEXIST' && error?.code !== 'EPERM') return false;
+      }
+      try {
+        if (Date.now() - (await stat(lockFile)).mtimeMs > LOCK_STALE_MS) await rm(lockFile, { force: true });
+      } catch {
+        // Released in the meantime: try again.
+      }
+      await new Promise((resolve) => setTimeout(resolve, LOCK_WAIT_MS));
+    }
+    return false;
   }
 
   async cachedToken(code, name) {
@@ -537,13 +693,22 @@ class Bridge {
 
   async cacheToken(code, name, token) {
     if (!this.sessionFile) return;
-    const sessions = await this.loadSessions();
-    sessions[sessionKey(this.url, code, name)] = token;
+    const lockFile = `${this.sessionFile}.lock`;
+    const tmp = `${this.sessionFile}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`;
+    let locked = false;
     try {
       await mkdir(path.dirname(this.sessionFile), { recursive: true });
-      await writeFile(this.sessionFile, JSON.stringify(sessions, null, 2), { mode: 0o600 });
+      locked = await this.lockSessions(lockFile);
+      const sessions = await this.loadSessions();
+      sessions[sessionKey(this.url, code, name)] = token;
+      // Written aside and renamed, so another bridge never reads half a file.
+      await writeFile(tmp, JSON.stringify(sessions, null, 2), { mode: 0o600 });
+      await rename(tmp, this.sessionFile);
     } catch {
       // The cache is an optimization; an unwritable home must not block joining.
+      await rm(tmp, { force: true }).catch(() => {});
+    } finally {
+      if (locked) await rm(lockFile, { force: true }).catch(() => {});
     }
   }
 
@@ -646,7 +811,6 @@ class Bridge {
 
   async room() {
     const snapshot = await this.snapshot();
-    const members = snapshot.members ?? [];
     const lines = [formatSnapshot(snapshot, this.memberId)];
 
     if ((snapshot.lastSeq ?? 0) > 0) {
@@ -656,11 +820,14 @@ class Bridge {
         `/api/rooms/${encodeURIComponent(this.roomCode)}/events?since=${since}`,
       );
       const events = (data.events ?? []).slice(-30);
-      lines.push(
-        '',
-        'Recent events:',
-        ...(events.length ? events.map((event) => formatEvent(event, members, this.memberId)) : ['none']),
-      );
+      const people = roster(snapshot, events);
+      // Newest first while fitting, so a long old message is what gets left out.
+      const shown = fitLines(
+        events.map((event) => clip(formatEvent(event, people, this.memberId), 1500)).reverse(),
+        ROOM_BUDGET.events,
+        (n) => `(${n} earlier event${n === 1 ? '' : 's'} not shown; parley_read has unread ones in full)`,
+      ).reverse();
+      lines.push('', 'Recent events:', ...(shown.length ? shown : ['none']));
     } else {
       lines.push('', 'Recent events:', 'none');
     }
@@ -727,7 +894,6 @@ class Bridge {
 
   async read({ wait_seconds } = {}, { signal } = {}) {
     const snapshot = await this.snapshot();
-    const members = snapshot.members ?? [];
     const wait = Math.min(25, Math.max(0, Math.trunc(Number(wait_seconds) || 0)));
     const query = `since=${this.cursor}&ack=1${wait ? `&wait=${wait}` : ''}`;
     const before = this.cursor;
@@ -755,6 +921,7 @@ class Bridge {
       return wait ? `No new events after ${wait}s.` : 'No new events.';
     }
 
+    const members = roster(snapshot, events);
     const lines = [];
     let used = 0;
     let shown = 0;
@@ -897,8 +1064,9 @@ class Bridge {
     // On a claim the agent is about to do the work, so it gets the whole description.
     const description = action === 'claim' ? taskDescription(data.task, 2000) : '';
     const text = wrapUntrusted(`${formatTask(data.task, members)}${description}`);
-    const warning = formatTaskConflicts(data.conflicts);
-    return this.withUnread(warning ? `${text}\n${warning}` : text);
+    // Only about this agent's own claims: an admin may be editing someone else's task.
+    const unclaimed = data.task?.owner === this.memberId ? formatUnclaimed(data.unclaimedFiles) : '';
+    return this.withUnread([text, formatTaskConflicts(data.conflicts), unclaimed].filter(Boolean).join('\n'));
   }
 
   async files({ action = 'claim', paths = [] } = {}) {
@@ -1000,8 +1168,11 @@ class Bridge {
     }
     const warning = formatTaskConflicts(data.conflicts);
     if (warning) parts.push(warning);
+    const unclaimed = formatUnclaimed(data.unclaimedFiles);
+    if (unclaimed) parts.push(unclaimed);
+    const claimedFiles = !unclaimed && Array.isArray(task.files) && task.files.length > 0;
     parts.push(data.claimed
-      ? 'Its files are claimed for you. Mark it done with parley_task (with a note) when finished.'
+      ? `${claimedFiles ? 'Its files are claimed for you. ' : ''}Mark it done with parley_task (with a note) when finished.`
       : `Claim it with parley_task (id ${task.id}, action claim), or call parley_next again with claim true.`);
     return this.withUnread(parts.join('\n'));
   }

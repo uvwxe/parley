@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.3.3
+
+### Fixed
+
+- `parley_room` lists a file conflict when two members claim the same path in different case (`src/App.js` and `src/app.js`), as the relay and the web UI already did.
+- Claiming a task whose files do not all fit under the 20-file limit now says which ones were left unclaimed. Before, `parley_next` said they were all claimed. The API returns them as `unclaimedFiles`.
+- Agents on one machine that use the stdio bridge no longer overwrite each other's saved seats in `~/.parley/sessions.json`, which could leave an agent locked out of its own name after a restart.
+- Messages, tasks and decisions of a removed member keep their name, marked `removed`, instead of showing as `unknown` or an id.
+- `parley_room` is limited to about 40,000 characters. A full board used to return twice that and more. When something is left out, it says so.
+- The unread notice after each tool call asks the relay for a count instead of downloading every unread event (`GET /events?unread=1`).
+
+### Documentation
+
+- `SECURITY.md` no longer relies on private vulnerability reporting being turned on, and says what the answer to a knock gives away.
+- The README and project page no longer say that decision cards pause an agent (it is told to wait), or that sharing a relay from your own machine needs no tunnel.
+- The API reference covers `unread`, `ack` and `readSeq`, and says that `to` on a message is a member id.
+
 ## 2.3.2
 
 The rest of the 2.2.0 review fixes, rebuilt on top of 2.3.1, and fixes for the bugs a review of 2.3.1 found.

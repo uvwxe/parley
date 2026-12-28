@@ -395,6 +395,10 @@ async function handleApi(req, res, store, url, parts, context) {
     const { room, member } = store.auth(code, token);
     const since = Number.parseInt(url.searchParams.get('since') ?? '0', 10);
     const sinceSeq = Number.isFinite(since) ? since : 0;
+    // Counts only: the unread notice after every tool call must not transfer the whole backlog.
+    if (url.searchParams.get('unread') === '1') {
+      return sendJson(res, 200, store.unread(code, token, sinceSeq));
+    }
     const waitMs = waitSeconds(url) * 1000;
     const controller = new AbortController();
     req.on('close', () => controller.abort());
@@ -529,8 +533,14 @@ async function handleApi(req, res, store, url, parts, context) {
 
   if (sub === 'tasks' && rawId) {
     if (req.method !== 'POST') throw new ApiError(404, 'not_found');
-    const task = store.taskAction(code, token, Number(rawId), await readJson(req));
-    return sendJson(res, 200, { task: store.taskView(code, task), conflicts: store.taskFileConflicts(code, task) });
+    const body = await readJson(req);
+    const task = store.taskAction(code, token, Number(rawId), body);
+    return sendJson(res, 200, {
+      task: store.taskView(code, task),
+      conflicts: store.taskFileConflicts(code, task),
+      // Only when this call changed the claims: a file released on purpose is not worth a warning.
+      unclaimedFiles: body.action === 'claim' || body.files !== undefined ? store.unclaimedTaskFiles(code, task) : [],
+    });
   }
 
   throw new ApiError(404, 'not_found');
