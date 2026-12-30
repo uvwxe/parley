@@ -225,3 +225,18 @@ test('agent tools work when the relay listens on one address', { skip: !otherAdd
   assert.ok(!result.isError, result.content[0].text);
   assert.match(result.content[0].text, /Agents/);
 });
+
+test('the catch-up lists a task under where it ended up, not every step', (t) => {
+  const { store } = tempStore(t);
+  const { code, host, seat } = room(store);
+  const ann = seat('ann');
+  const a = store.createTask(code, ann.token, { title: 'claimed then released' });
+  const b = store.createTask(code, ann.token, { title: 'still in progress' });
+  const since = store.room(code).seq;
+  store.taskAction(code, ann.token, a.id, { action: 'claim' });
+  store.taskAction(code, ann.token, b.id, { action: 'claim' });
+  store.taskAction(code, ann.token, a.id, { action: 'release' });
+  const tasks = store.digest(code, host.token, { since }).tasks;
+  assert.deepEqual(tasks.claimed.map((x) => x.title), ['still in progress']);
+  assert.deepEqual(tasks.released.map((x) => x.title), ['claimed then released']);
+});

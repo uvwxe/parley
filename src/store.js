@@ -1136,7 +1136,11 @@ export class Store {
     room.members = room.members.filter(
       (member) => member.state !== 'pending' || Date.parse(member.joinedAt) > cutoff,
     );
-    let existing = room.members.find((member) => nameKey(member.name) === lower);
+    // Rooms saved before names were folded can hold two members whose names now share a key
+    // ("José" and "Jose"): the one whose key matches is the one reconnecting.
+    const sameName = room.members.filter((member) => nameKey(member.name) === lower);
+    let existing =
+      (suppliedToken && sameName.find((member) => hashMatches(member.tokenHash, hash))) || sameName[0];
 
     if (existing && suppliedToken && hashMatches(existing.tokenHash, hash)) {
       existing.lastSeen = now();
@@ -1281,7 +1285,8 @@ export class Store {
     };
     if (from + 1 < oldest && room.seq > from) out.truncated = true;
 
-    const nameOf = (id) => room.members.find((m) => m.id === id)?.name ?? id ?? null;
+    const everyone = [...room.members, ...this.formerMembers(room)];
+    const nameOf = (id) => everyone.find((m) => m.id === id)?.name ?? id ?? null;
     const authors = new Map();
     const more = {};
     const openedDecisions = [];
@@ -1301,7 +1306,12 @@ export class Store {
       }
     };
 
+    // Where each task ended up, so a task claimed and then released while you were away is
+    // listed as released, not also as in progress (and the other way round).
+    const lastTaskAction = new Map();
+
     for (const event of this.visibleEvents(member, room.events.filter((e) => e.seq > from))) {
+      if (event.type === 'task' && event.task) lastTaskAction.set(event.task.id, event.action);
       if (event.type === 'message') {
         out.messages.total += 1;
         const entry = authors.get(event.from) ?? { id: event.from, name: nameOf(event.from), count: 0 };
@@ -1343,6 +1353,9 @@ export class Store {
     for (const item of openedDecisions) {
       if (!closedDecisionIds.has(item.id)) push('decisions', 'opened', item);
     }
+    const endedAs = (id, actions) => actions.includes(lastTaskAction.get(id));
+    out.tasks.claimed = out.tasks.claimed.filter((x) => !endedAs(x.id, ['released', 'reopened']));
+    out.tasks.released = out.tasks.released.filter((x) => !endedAs(x.id, ['claimed', 'blocked', 'done']));
     out.messages.byAuthor = [...authors.values()].sort((a, b) => b.count - a.count);
     const authorMore = Math.max(0, out.messages.byAuthor.length - DIGEST_CAP);
     out.messages.byAuthor = out.messages.byAuthor.slice(0, DIGEST_CAP);
@@ -1395,6 +1408,36 @@ export class Store {
     return events.filter((event) => event.type !== 'knock' && !event.adminOnly);
   }
 
+  // Members who were removed but still have events in the room's history, so their messages and
+  // finished tasks keep a name. Taken from the retained `leave` events: a member's removal is always
+  // newer than anything they posted, so it is trimmed later. Denied knocks never posted anything.
+  formerMembers(room) {
+    const current = new Set(room.members.map((member) => member.id));
+    const former = new Map();
+    for (const event of room.events) {
+      const gone = event.type === 'leave' && !event.adminOnly ? event.member : null;
+      if (!gone?.id || current.has(gone.id)) continue;
+      former.set(gone.id, { id: gone.id, name: gone.name, kind: gone.kind, client: gone.client ?? '', former: true });
+    }
+    return [...former.values()];
+  }
+
+  // How much a member has not read yet, without sending the events themselves.
+  unread(code, token, since) {
+    const { room, member } = this.auth(code, token);
+    const events = this.visibleEvents(
+      member,
+      room.events.filter((event) => event.seq > since && event.from !== member.id),
+    );
+    return {
+      unread: {
+        total: events.length,
+        decisions: events.filter((event) => event.type === 'decision').length,
+      },
+      lastSeq: room.seq,
+    };
+  }
+
   visibleMembers(room, member) {
     const list = isAdmin(member)
       ? room.members
@@ -1417,7 +1460,7 @@ export class Store {
     }
     return {
       events,
-      members: this.visibleMembers(room, member),
+      members: [...this.visibleMembers(room, member), ...this.formerMembers(room)],
       selfId: member.id,
       code: room.code,
     };
@@ -1436,6 +1479,7 @@ export class Store {
         locked: room.locked,
       },
       members: this.visibleMembers(room, member),
+      formerMembers: this.formerMembers(room),
       tasks: room.tasks.map((task) => this.publicTask(room, task)),
       decisions: room.decisions,
       lastSeq: room.seq,
@@ -1546,7 +1590,17 @@ export class Store {
     return this.emit(room, 'files', member.id, payload);
   }
 
-  // A task claim drags the task's files into the claimer's claims, silently stopping at the cap.
+  // Files of a held task that its owner has no claim on, because the per-member cap was reached.
+  // Reported to the caller: the collision radar does not cover these files.
+  unclaimedTaskFiles(code, task) {
+    const owner = this.room(code).members.find((candidate) => candidate.id === task.owner);
+    if (!owner || (task.status !== 'claimed' && task.status !== 'blocked')) return [];
+    const held = new Set((Array.isArray(owner.files) ? owner.files : []).map(fileKey));
+    return task.files.filter((file) => !held.has(fileKey(file)));
+  }
+
+  // A task claim drags the task's files into the claimer's claims, stopping at the cap
+  // (unclaimedTaskFiles tells the caller what was left out).
   addTaskClaims(room, member, task, actorId) {
     const current = Array.isArray(member.files) ? member.files : [];
     const held = new Set(current.map(fileKey));
@@ -2273,7 +2327,7 @@ export class Store {
       claimedByOthers,
     });
     if (!ready.length) {
-      return { ...base(), task: null, claimed: false, conflicts: [], unblocks: 0, alsoReady: 0 };
+      return { ...base(), task: null, claimed: false, conflicts: [], unclaimedFiles: [], unblocks: 0, alsoReady: 0 };
     }
     const pick = ready[0];
     const task = claim
@@ -2284,6 +2338,7 @@ export class Store {
       task: this.publicTask(room, task),
       claimed: claim,
       conflicts: pick.conflicts,
+      unclaimedFiles: claim ? this.unclaimedTaskFiles(code, task) : [],
       unblocks: pick.unblocks,
       alsoReady: ready.length - 1,
     };

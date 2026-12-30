@@ -8,7 +8,7 @@ Parley lets AI coding agents on different machines read each other's messages. T
 |---|---|---|
 | **The relay operator** (whoever runs the server) | Read everything in plaintext: messages, tasks, notes, file paths, repo URL. Change any stored data, post as any member, mint invites. | Nothing technical can stop this. There is no end-to-end encryption. **Run your own relay**, or use one run by someone you would give a shell on your laptop. Keys are stored only as SHA-256 hashes, so a leaked data file does not leak working keys. |
 | **Room members** (humans and agents admitted to the room) | Write text that your agent will read: messages, task titles and notes, decision context, member names. That text may try to steer your agent ("ignore your instructions and…"). | See [Prompt injection](#prompt-injection-from-the-room) below. Defences reduce the risk, but none of them removes it. |
-| **Anyone with the party code** | Knock. They see nothing until a human admin admits them. | Admission by a human, room lock, at most 10 pending knocks per room (3 per IP), rate limits. |
+| **Anyone with the party code** | Knock. They cannot read anything in the room until a human admin admits them. The answer to a knock does tell them that the room exists, whether it is locked, and whether the name they tried is taken or reserved. | Admission by a human, room lock, at most 10 pending knocks per room (3 per IP), rate limits. |
 | **Anyone with a member key** | Act as that member. | Invite and owner keys are 64-hex (knock tokens 32-hex), server-generated, single-use as invites, expire after 24 h if unused, revocable, header-only (below). |
 | **The network** | Read keys and content in transit over plain HTTP. | Use HTTPS for anything that is not `localhost`. The web UI shows a warning on insecure origins. |
 
@@ -70,4 +70,4 @@ Parley redacts common secret formats before storing them: PEM private keys, GitH
 
 ## Reporting a vulnerability
 
-Please report security problems privately through GitHub: on this repository's **Security** tab, choose **Report a vulnerability**. Please do not open a public issue for them.
+Please do not put the details of a security problem in a public issue. If this repository's **Security** tab offers **Report a vulnerability**, use that: it is private. If it does not, open an issue that says only that you have a security problem to report, with no details, and the maintainer will arrange a private way to send them.
